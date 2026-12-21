@@ -510,6 +510,85 @@ html, body {
 .alert-title { font-weight: 600; color: var(--text-primary); }
 .alert-desc { color: var(--text-secondary); font-size: 11.5px; }
 
+/* G21 主动弹性护航栏 */
+.g21-guard-bar {
+  margin-top: 10px;
+  padding: 8px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: #0e1520;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+}
+
+.g21-left,
+.g21-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.g21-light {
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 3px;
+}
+
+.g21-light.is-ok {
+  background: rgba(34, 197, 94, 0.16);
+  color: #86efac;
+  border: 1px solid rgba(34, 197, 94, 0.35);
+}
+
+.g21-light.is-warn {
+  background: rgba(245, 158, 11, 0.18);
+  color: #fcd34d;
+  border: 1px solid rgba(245, 158, 11, 0.4);
+}
+
+.g21-light.is-blocked {
+  background: rgba(239, 68, 68, 0.2);
+  color: #fca5a5;
+  border: 1px solid rgba(239, 68, 68, 0.5);
+}
+
+.g21-metrics {
+  font-size: 12px;
+  color: var(--text-primary);
+}
+
+.g21-stats {
+  font-size: 11.5px;
+}
+
+.g21-blockers {
+  margin-top: 7px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.blocker-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  background: rgba(245, 158, 11, 0.06);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.blocker-chip strong {
+  color: var(--text-primary);
+}
+
 /* 双栏主区 */
 .split-row {
   display: grid;

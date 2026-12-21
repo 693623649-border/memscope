@@ -85,6 +85,23 @@ class MemoryStorage:
                 cur.execute("ALTER TABLE ai_reports ADD COLUMN plan_json TEXT NOT NULL DEFAULT '{}'")
             if "executions_json" not in cols:
                 cur.execute("ALTER TABLE ai_reports ADD COLUMN executions_json TEXT NOT NULL DEFAULT '[]'")
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS guard_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts REAL NOT NULL,
+                    level TEXT NOT NULL,
+                    trigger_source TEXT NOT NULL,
+                    before_win_avail INTEGER NOT NULL,
+                    after_win_avail INTEGER NOT NULL,
+                    before_commit_avail INTEGER NOT NULL,
+                    after_commit_avail INTEGER NOT NULL,
+                    reclaimed_phys INTEGER NOT NULL,
+                    ready_after INTEGER NOT NULL,
+                    summary TEXT NOT NULL,
+                    steps_json TEXT NOT NULL DEFAULT '[]',
+                    blockers_json TEXT NOT NULL DEFAULT '[]'
+                )
+            """)
             self._conn.commit()
 
     def _warm_window_from_db(self) -> None:
@@ -342,6 +359,132 @@ class MemoryStorage:
                 (limit,),
             ).fetchall()
         return [self._row_to_report(r) for r in rows]
+
+    def save_guard_event(
+        self,
+        *,
+        level: str,
+        trigger_source: str,
+        before_win_avail: int,
+        after_win_avail: int,
+        before_commit_avail: int,
+        after_commit_avail: int,
+        reclaimed_phys: int,
+        ready_after: bool,
+        summary: str,
+        steps: list[dict[str, Any]],
+        blockers: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        ts = time.time()
+        steps_json = json.dumps(steps, ensure_ascii=False)
+        blockers_json = json.dumps(blockers, ensure_ascii=False)
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT INTO guard_events (
+                    ts, level, trigger_source,
+                    before_win_avail, after_win_avail,
+                    before_commit_avail, after_commit_avail,
+                    reclaimed_phys, ready_after, summary, steps_json, blockers_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ts,
+                    level,
+                    trigger_source,
+                    int(before_win_avail),
+                    int(after_win_avail),
+                    int(before_commit_avail),
+                    int(after_commit_avail),
+                    int(reclaimed_phys),
+                    1 if ready_after else 0,
+                    summary,
+                    steps_json,
+                    blockers_json,
+                ),
+            )
+            ev_id = int(cur.lastrowid or 0)
+            self._conn.execute(
+                """
+                DELETE FROM guard_events
+                WHERE id NOT IN (SELECT id FROM guard_events ORDER BY id DESC LIMIT 200)
+                """
+            )
+            self._conn.commit()
+        return {
+            "id": ev_id,
+            "ts": ts,
+            "level": level,
+            "trigger_source": trigger_source,
+            "before_win_avail": int(before_win_avail),
+            "after_win_avail": int(after_win_avail),
+            "before_commit_avail": int(before_commit_avail),
+            "after_commit_avail": int(after_commit_avail),
+            "reclaimed_phys": int(reclaimed_phys),
+            "ready_after": bool(ready_after),
+            "summary": summary,
+            "steps": steps,
+            "blockers": blockers,
+        }
+
+    def list_guard_events(self, limit: int = 20) -> list[dict[str, Any]]:
+        limit = max(1, min(100, int(limit)))
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT id, ts, level, trigger_source,
+                       before_win_avail, after_win_avail,
+                       before_commit_avail, after_commit_avail,
+                       reclaimed_phys, ready_after, summary, steps_json, blockers_json
+                FROM guard_events
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                steps = json.loads(r["steps_json"])
+            except Exception:
+                steps = []
+            try:
+                blockers = json.loads(r["blockers_json"])
+            except Exception:
+                blockers = []
+            out.append({
+                "id": int(r["id"]),
+                "ts": float(r["ts"]),
+                "level": str(r["level"]),
+                "trigger_source": str(r["trigger_source"]),
+                "before_win_avail": int(r["before_win_avail"]),
+                "after_win_avail": int(r["after_win_avail"]),
+                "before_commit_avail": int(r["before_commit_avail"]),
+                "after_commit_avail": int(r["after_commit_avail"]),
+                "reclaimed_phys": int(r["reclaimed_phys"]),
+                "ready_after": bool(r["ready_after"]),
+                "summary": str(r["summary"]),
+                "steps": steps,
+                "blockers": blockers,
+            })
+        return out
+
+    def guard_stats_24h(self) -> dict[str, Any]:
+        since = time.time() - 86400.0
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT COUNT(*) AS cnt,
+                       COALESCE(SUM(CASE WHEN reclaimed_phys > 0 THEN reclaimed_phys ELSE 0 END), 0) AS total_reclaimed
+                FROM guard_events
+                WHERE ts >= ?
+                """,
+                (since,),
+            ).fetchone()
+        return {
+            "count_24h": int(row["cnt"]) if row else 0,
+            "reclaimed_bytes_24h": int(row["total_reclaimed"]) if row else 0,
+        }
 
     def close(self) -> None:
         with self._lock:

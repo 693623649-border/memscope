@@ -88,6 +88,24 @@
         </div>
 
         <div id="alertsStrip" class="alerts-strip"></div>
+
+        <!-- G21 自动化防卡死主动弹性护航条 -->
+        <div id="g21GuardBar" class="g21-guard-bar">
+          <div class="g21-left">
+            <span id="g21Light" class="g21-light is-ok">G21 护航就绪</span>
+            <span id="g21Metrics" class="g21-metrics mono">WinAvail -- / 8G · CommitAvail -- / 20G · WSL -- / 14G</span>
+            <span id="g21Stats" class="g21-stats muted mono">24h 自愈 0 次</span>
+          </div>
+          <div class="g21-right">
+            <label class="toggle-wrap" title="开启后每 3 秒本地监控：WinAvail < 10.5G 或 WSL 缓存 >= 2G 自动无损回收（保护前台窗口与 Kiri 预热期，绝不杀进程）">
+              <input id="chkElasticGuard" type="checkbox" checked />
+              <span class="toggle-track"></span>
+              <span class="toggle-text">弹性护航</span>
+            </label>
+            <button id="btnGuardRescue" class="btn btn-outline btn-xs" type="button" title="立即执行一次无损弹性抢救（回收 WSL 缓存 + 裁剪后台冷工作集）并返回 G21 余量">立即弹性抢救</button>
+          </div>
+        </div>
+        <div id="g21BlockersRow" class="g21-blockers hidden"></div>
       </section>
 
       <!-- 第二排：左侧用途 Treemap + 分类排行，右侧外部 API 模型实时检测 -->
@@ -240,6 +258,7 @@
               <span>WSL2 Linux 内部透视</span>
               <div class="wsl-head-right">
                 <span id="wslMetaHint" class="mono muted">检测中</span>
+                <button id="btnRefreshWsl" class="btn btn-ghost btn-xs" type="button" title="手动刷新 WSL 内部内存（平时自动探测间隔 120s，避免阻断 WSL 60s 自动休眠）">刷新</button>
                 <button id="btnDropWslCache" class="btn btn-ghost btn-xs" type="button" title="无损执行 drop_caches 释放 Linux 页缓存，不会关闭 WSL 或中断任务">回收 Linux 缓存</button>
               </div>
             </div>

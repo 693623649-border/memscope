@@ -14,6 +14,7 @@ import urllib.request
 from memscope.ai_detector import evaluate_local_alerts, parse_model_response
 from memscope.classifier import classify_process
 from memscope.config import normalize_model_name
+from memscope.elastic_guard import evaluate_g21_status, identify_hard_blockers, is_kiri_warmup_active
 from memscope.server import MemScopeApp, create_server
 from memscope.win32_mem import terminate_process_safe, trim_process_working_set
 
@@ -103,6 +104,62 @@ class MemScopeTestSuite(unittest.TestCase):
     def tearDown(self) -> None:
         self.app.shutdown()
         self._tmp.cleanup()
+
+    def test_g21_evaluation_and_kiri_warmup_guard(self) -> None:
+        GIB = 1024 ** 3
+        fake_snap = {
+            "reconciliation": {
+                "avail_phys_bytes": int(7.2 * GIB),
+                "commit_total_bytes": int(34.0 * GIB),
+                "commit_limit_bytes": int(49.0 * GIB),
+            },
+            "wsl": {
+                "running": True,
+                "available": True,
+                "mem_available_bytes": int(16.0 * GIB),
+                "buffers_bytes": int(2.5 * GIB),
+                "cached_bytes": int(1.0 * GIB),
+                "anon_pages_bytes": int(0.5 * GIB),
+            },
+            "app_groups": [
+                {
+                    "group_key": "mumunxdevice.exe",
+                    "name": "MuMuNxDevice.exe",
+                    "category": "vm_wsl",
+                    "count": 1,
+                    "private_ws_bytes": int(1.0 * GIB),
+                    "commit_bytes": int(11.5 * GIB),
+                    "commit_gap_bytes": int(10.5 * GIB),
+                },
+                {
+                    "group_key": "lody.exe",
+                    "name": "lody.exe",
+                    "category": "ai_dev",
+                    "count": 24,
+                    "private_ws_bytes": int(2.6 * GIB),
+                    "commit_bytes": int(3.8 * GIB),
+                    "commit_gap_bytes": int(1.2 * GIB),
+                },
+            ],
+        }
+        g21 = evaluate_g21_status(fake_snap, self.app.config_store.get_internal())
+        self.assertFalse(g21["g21_pass"])
+        self.assertEqual(g21["state"], "blocked")
+        self.assertFalse(g21["win_ok"])
+        self.assertFalse(g21["commit_ok"])
+        kinds = {b["kind"] for b in identify_hard_blockers(fake_snap)}
+        self.assertIn("commit_hog", kinds)
+        self.assertIn("idle_sessions", kinds)
+        self.assertIn("low_pagefile_limit", kinds)
+
+        # 验证 Kiri 预热期标记检测
+        warmup_dir = self.tmp_root / "fake_harbor_runs" / "rl-v84"
+        warmup_dir.mkdir(parents=True, exist_ok=True)
+        marker = warmup_dir / "kiri-restart-20261222.json"
+        marker.write_text('{"status":"warming"}', encoding="utf-8")
+        active, found = is_kiri_warmup_active(str(self.tmp_root / "fake_harbor_runs"), max_age_sec=600.0)
+        self.assertTrue(active)
+        self.assertIn("kiri-restart-20261222.json", found)
 
     def test_plan_parser_safety_guards(self) -> None:
         raw = (
@@ -295,6 +352,38 @@ class MemScopeTestSuite(unittest.TestCase):
             with urllib.request.urlopen(f"{base}/api/ai/reports", timeout=5) as r:
                 rep_res = json.loads(r.read().decode("utf-8"))
                 self.assertGreaterEqual(len(rep_res["reports"]), 2)
+
+            # 8. 验证 G21 主动弹性护航状态与 ensure-headroom 抢救接口
+            with urllib.request.urlopen(f"{base}/api/guard/status", timeout=5) as r:
+                gs = json.loads(r.read().decode("utf-8"))
+                self.assertIn("g21", gs["status"])
+
+            # 8.1 极低目标阈值应毫秒级直通且不触发动作
+            ok_req = urllib.request.Request(
+                f"{base}/api/guard/ensure-headroom",
+                data=json.dumps({"min_win_gib": 0.1, "min_commit_gib": 0.1, "min_wsl_gib": 0.1}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(ok_req, timeout=10) as r:
+                ok_res = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(ok_res["ok"])
+                self.assertTrue(ok_res["ready"])
+                self.assertFalse(ok_res["action_taken"])
+
+            # 8.2 显式 force=True 验证完整抢救路径与 guard_events 落盘
+            force_req = urllib.request.Request(
+                f"{base}/api/guard/ensure-headroom",
+                data=json.dumps({"min_win_gib": 0.1, "min_commit_gib": 0.1, "force": True, "source": "unit_test"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(force_req, timeout=15) as r:
+                f_res = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(f_res["ok"])
+                self.assertTrue(f_res["action_taken"])
+                self.assertIn("event", f_res)
+                self.assertGreaterEqual(len(self.app.storage.list_guard_events(limit=5)), 1)
         finally:
             server.shutdown()
             server.server_close()

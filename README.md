@@ -54,6 +54,19 @@
 | `purge_standby_cache` | 无损安全 (`safe`) | 清理 Windows Standby 备用缓存列表 | 仅管理员模式下生效，非管理员自动跳过并提示 |
 | `suggest_close_process` | 人工确认 (`manual_only`) | 建议用户核实后手动关闭的闲置高占用应用 | **代码层硬锁严禁自动执行**，仅在界面提供「定位进程」按钮 |
 
+### 5. G21 自动化防卡死主动弹性护航守护（Elastic Guard）
+专为自动化流水线（如 32 GiB 宿主机并行跑容器/训练/Agent 门禁 `WinAvail >= 8 GiB`、`CommitAvail >= 20 GiB`、`WSL可用 >= 14 GiB`）设计的**零 API 延迟本地分级无损自愈引擎**：
+- **L1 预防级**（`WinAvail < 10.5 GiB` 或 `WSL 缓存 >= 2.0 GiB`）：提前自动执行无损 WSL2 页缓存回收 + 后台冷工作集裁剪（通过 Win32 `GetForegroundWindow` 自动保护你当前正在交互的前台窗口，且检测 `kiri-restart-*.json` 避让 Kiri 容器冷启预热期）。
+- **L2 抢救级**（`WinAvail < 9.0 GiB` 或 `CommitAvail < 22.0 GiB`）：强力无损回收 + 管理员模式下清理 Standby 缓存，并落盘 `guard_events` 审计记录。
+- **L3 硬大户定位级**：若无损回收后仍低于 G21 红线，立即精准点名不可压缩硬大户（如高 Commit 模拟器、大量已完成未归档的 Agent/Lody 会话、WSL 匿名高占用或页面文件上限偏低），并联动外部大模型深度诊断。
+- **防 WSL 续命机制**：后台自动探测 WSL 内部间隔默认设为 `120s`（大于 `.wslconfig` 的 `vmIdleTimeout=60s`），且 `vmmemWSL` 休眠时绝不调 `wsl.exe`，彻底避免监控软件阻断 WSL 自动休眠归零。
+- **自动化脚本主动抢救接口**：任何外部脚本在门禁失败前只需调用：
+  ```powershell
+  Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:18765/api/guard/ensure-headroom" -ContentType "application/json" -Body '{"min_win_gib":8.5,"min_commit_gib":20.5}'
+  ```
+  MemScope 将在 2~3 秒内无损挤出可用余量并返回 `{ready, g21, reclaimed_phys_bytes, hard_blockers}`，杜绝自动化任务被动空等。
+- **Commit 天花板扩容工具**：配套 [scripts/expand_pagefile.ps1](scripts/expand_pagefile.ps1)，可一键以管理员权限安全扩容 `C:\pagefile.sys`（默认 `24~48 GiB`，把 Commit Limit 从 ~49 GiB 抬升至 ~79 GiB，支持 `-RestoreAuto` 一键还原）。
+
 ---
 
 ## 快速开始
@@ -92,12 +105,15 @@
 ```text
 .
 ├── memscope/
-│   ├── win32_mem.py      # Win32 原生 ctypes 内存/进程采集、安全瘦身、Standby/WSL 缓存回收
+│   ├── win32_mem.py      # Win32 原生 ctypes 内存/进程采集、前台保护瘦身、防续命 WSL 透视与缓存回收
 │   ├── classifier.py     # 7 大业务用途归类与 100% 物理内存 / Commit 隐藏差值对账引擎
-│   ├── storage.py        # SQLite WAL 历史采样、滑动窗口泄漏斜率与 AI 诊断/清理战果存储
+│   ├── elastic_guard.py  # G21 三级主动弹性护航守护、Kiri 预热避让、硬大户识别与 ensure-headroom 引擎
+│   ├── storage.py        # SQLite WAL 历史采样、滑动窗口泄漏斜率、AI 战果与 guard_events 审计存储
 │   ├── ai_detector.py    # 本地规则哨兵、外部 LLM 客户端、方案解析器、安全清理执行器与双轨调度
 │   ├── config.py         # 本地 config.json 原子读写、环境变量回退、模型名规范化与密钥脱敏
 │   └── server.py         # ThreadingHTTPServer 后台采样守护与 REST API 路由
+├── scripts/
+│   └── expand_pagefile.ps1 # 管理员一键扩容 Windows 页面文件抬高 Commit Limit（支持 -RestoreAuto 还原）
 ├── static/
 │   ├── index.html        # 精密仪器风仪表盘骨架与配置弹窗
 │   ├── styles.css        # 深石板低饱和语义样式系统（零外部 CDN，全离线可用）
@@ -123,7 +139,10 @@
 | `POST /api/ai/test` | 测试外部 API 连通性与所选 `effort` |
 | `POST /api/ai/diagnose` | 触发中文诊断与方案生成（支持 `question` 追问与 `auto_execute_safe`） |
 | `POST /api/ai/execute-plan` | 按白名单安全执行指定报告的全部无损方案或单条工具动作 |
-| `POST /api/action/trim-all` / `trim-group` / `trim-pid` | 无损工作集瘦身 |
+| `POST /api/guard/ensure-headroom` | 自动化门禁主动抢救接口：不足水位时 2~3 秒无损挤出空间并返回最新 G21 状态 |
+| `GET /api/guard/status` | 获取 G21 实时护航三线状态、24h 自愈统计与最近护航事件 |
+| `POST /api/action/refresh-wsl` | 手动按需刷新 WSL 内部内存透视（平时 120s 防续命） |
+| `POST /api/action/trim-all` / `trim-group` / `trim-pid` | 无损工作集瘦身（默认保护当前前台活跃窗口） |
 | `POST /api/action/drop-wsl-cache` | 无损回收 WSL2 Linux 文件页缓存（不关闭 WSL） |
 | `POST /api/action/purge-standby` | 清理 Windows Standby 备用缓存（需管理员权限） |
 

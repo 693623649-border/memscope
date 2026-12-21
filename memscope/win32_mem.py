@@ -168,6 +168,10 @@ _psapi = ctypes.WinDLL("psapi", use_last_error=True)
 _ntdll = ctypes.WinDLL("ntdll", use_last_error=True)
 _advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
 _shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+_user32 = ctypes.WinDLL("user32", use_last_error=True)
+_user32.GetForegroundWindow.restype = wintypes.HWND
+_user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+_user32.GetWindowThreadProcessId.restype = wintypes.DWORD
 
 _kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
 _kernel32.OpenProcess.restype = wintypes.HANDLE
@@ -205,6 +209,19 @@ def is_admin() -> bool:
         return bool(_shell32.IsUserAnAdmin())
     except Exception:
         return False
+
+
+def get_foreground_pid() -> int:
+    """获取当前用户正在交互的前台窗口所属 PID，用于工作集裁剪时保护前台流畅度."""
+    try:
+        hwnd = _user32.GetForegroundWindow()
+        if not hwnd:
+            return 0
+        pid = wintypes.DWORD(0)
+        _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return int(pid.value)
+    except Exception:
+        return 0
 
 
 def _enable_privilege(privilege_name: str) -> bool:
@@ -437,14 +454,27 @@ class Win32MemoryCollector:
 
         return raw_procs
 
-    def get_wsl_info(self, has_vmmem: bool) -> dict[str, Any]:
+    def get_wsl_info(
+        self,
+        has_vmmem: bool,
+        *,
+        force: bool = False,
+        min_interval_sec: float = 120.0,
+    ) -> dict[str, Any]:
+        """读取 WSL 内部内存信息。
+
+        默认采用防续命长间隔（120s > .wslconfig vmIdleTimeout 60s），
+        避免周期性调用 wsl.exe 不断重置 WSL 空闲休眠倒计时；
+        且当 vmmemWSL 不存在时绝不调用 wsl.exe，绝不误唤醒休眠中的 WSL。
+        """
         now = time.time()
         with self._wsl_lock:
             cached = dict(self._wsl_cache)
+            elapsed = now - float(self._wsl_cache.get("updated_at", 0.0))
             should_refresh = (
                 has_vmmem
                 and (not self._wsl_probing)
-                and (now - float(self._wsl_cache.get("updated_at", 0.0)) >= 15.0)
+                and (force or self._wsl_cache.get("updated_at", 0.0) == 0.0 or elapsed >= min_interval_sec)
             )
             if should_refresh:
                 self._wsl_probing = True
@@ -466,8 +496,13 @@ class Win32MemoryCollector:
             }
 
         if should_refresh:
-            t = threading.Thread(target=self._probe_wsl_worker, name="memscope-wsl-probe", daemon=True)
-            t.start()
+            if force:
+                self._probe_wsl_worker()
+                with self._wsl_lock:
+                    cached = dict(self._wsl_cache)
+            else:
+                t = threading.Thread(target=self._probe_wsl_worker, name="memscope-wsl-probe", daemon=True)
+                t.start()
 
         cached["running"] = True
         return cached
@@ -669,14 +704,36 @@ def drop_wsl_page_cache(timeout: float = 6.0) -> dict[str, Any]:
         return {"ok": False, "message": f"WSL 缓存回收异常: {exc}"}
 
 
-def trim_all_safe_working_sets(processes: list[dict[str, Any]], min_mb: float = 30.0) -> dict[str, Any]:
-    """对所有非保护、工作集大于阈值的普通用户态进程执行安全工作集瘦身."""
+def trim_all_safe_working_sets(
+    processes: list[dict[str, Any]],
+    min_mb: float = 30.0,
+    *,
+    protect_foreground: bool = True,
+    exclude_names: set[str] | None = None,
+) -> dict[str, Any]:
+    """对所有非保护、非前台、工作集大于阈值的普通用户态进程执行安全工作集瘦身."""
     threshold = int(min_mb * 1024 * 1024)
+    excluded = {n.lower() for n in (exclude_names or set())}
+    fg_pid = get_foreground_pid() if protect_foreground else 0
+    fg_name = ""
+    if fg_pid > 0:
+        for p in processes:
+            if p["pid"] == fg_pid:
+                fg_name = p["name_lower"]
+                break
+        if fg_name:
+            excluded.add(fg_name)
+
     trimmed = 0
     skipped = 0
     failed = 0
     for proc in processes:
-        if proc["protected"] or proc["working_set_bytes"] < threshold:
+        if (
+            proc["protected"]
+            or proc["working_set_bytes"] < threshold
+            or (fg_pid > 0 and proc["pid"] == fg_pid)
+            or proc["name_lower"] in excluded
+        ):
             skipped += 1
             continue
         res = trim_process_working_set(proc["pid"])
@@ -684,12 +741,14 @@ def trim_all_safe_working_sets(processes: list[dict[str, Any]], min_mb: float = 
             trimmed += 1
         else:
             failed += 1
+    fg_note = f"（已保护前台应用 {fg_name}）" if fg_name else ""
     return {
         "ok": True,
         "trimmed_count": trimmed,
         "skipped_count": skipped,
         "failed_count": failed,
-        "message": f"已安全瘦身 {trimmed} 个进程的工作集（跳过受保护/小进程 {skipped} 个，受限 {failed} 个）",
+        "foreground_protected": fg_name,
+        "message": f"已安全瘦身 {trimmed} 个后台进程的工作集{fg_note}（跳过受保护/小进程 {skipped} 个，受限 {failed} 个）",
     }
 
 

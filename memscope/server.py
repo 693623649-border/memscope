@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, urlparse
 from .ai_detector import ExternalAIDetector, evaluate_local_alerts
 from .classifier import build_snapshot_analysis
 from .config import ConfigStore
+from .elastic_guard import ElasticMemoryGuard
 from .storage import MemoryStorage
 from .win32_mem import (
     Win32MemoryCollector,
@@ -41,6 +42,7 @@ class MemScopeApp:
         )
         self.collector = Win32MemoryCollector()
         self.ai_detector = ExternalAIDetector(self.config_store, self.storage)
+        self.elastic_guard = ElasticMemoryGuard(self.config_store, self.storage)
 
         self._state_lock = threading.Lock()
         self._latest_payload: dict[str, Any] | None = None
@@ -50,14 +52,30 @@ class MemScopeApp:
 
         self.ai_detector.set_runtime_hooks(
             get_processes_fn=self.get_raw_processes,
-            refresh_snapshot_fn=lambda: self.sample_once(trigger_auto_ai=False),
+            refresh_snapshot_fn=lambda: self.sample_once(trigger_auto_ai=False, trigger_guard=False),
+        )
+        self.elastic_guard.set_runtime_hooks(
+            get_processes_fn=self.get_raw_processes,
+            refresh_snapshot_fn=lambda force_wsl=False: self.sample_once(
+                trigger_auto_ai=False, trigger_guard=False, force_wsl_probe=force_wsl
+            ),
+            on_l3_blocked_fn=lambda snap: self.ai_detector.maybe_trigger_auto(snap, snap.get("alerts", [])),
         )
 
-    def sample_once(self, trigger_auto_ai: bool = True) -> dict[str, Any]:
+    def sample_once(
+        self,
+        trigger_auto_ai: bool = True,
+        trigger_guard: bool = False,
+        force_wsl_probe: bool = False,
+    ) -> dict[str, Any]:
+        cfg = self.config_store.get_internal()
         sys_mem = self.collector.collect_system_memory()
         procs = self.collector.collect_processes()
         has_vmmem = any(p["name_lower"] in ("vmmemwsl", "vmmem") for p in procs)
-        wsl_info = self.collector.get_wsl_info(has_vmmem)
+        wsl_interval = float(cfg.get("wsl_probe_interval_sec", 120))
+        wsl_info = self.collector.get_wsl_info(
+            has_vmmem, force=force_wsl_probe, min_interval_sec=wsl_interval
+        )
 
         # 预聚合当前每个 group 的 private_ws 用于增量计算
         cur_group_ws: dict[str, int] = {}
@@ -69,7 +87,6 @@ class MemScopeApp:
 
         deltas_5m, deltas_15m = self.storage.compute_group_deltas(cur_group_ws, sys_mem["timestamp"])
         analysis = build_snapshot_analysis(sys_mem, procs, wsl_info, deltas_5m, deltas_15m)
-        cfg = self.config_store.get_internal()
         alerts = evaluate_local_alerts(analysis, cfg)
         self.storage.record_snapshot(analysis)
 
@@ -77,11 +94,15 @@ class MemScopeApp:
             **analysis,
             "alerts": alerts,
             "ai_status": self.ai_detector.status(),
+            "guard_status": self.elastic_guard.status(analysis),
         }
         with self._state_lock:
             self._latest_payload = payload
             self._latest_raw_procs = procs
 
+        # 本地零延迟弹性护航优先于外部 AI 触发，第一时间抢救 G21 余量
+        if trigger_guard:
+            self.elastic_guard.maybe_auto_guard(payload)
         if trigger_auto_ai:
             self.ai_detector.maybe_trigger_auto(analysis, alerts)
         return payload
@@ -90,9 +111,10 @@ class MemScopeApp:
         with self._state_lock:
             snap = self._latest_payload
         if snap is None:
-            return self.sample_once(trigger_auto_ai=False)
+            return self.sample_once(trigger_auto_ai=False, trigger_guard=False)
         out = dict(snap)
         out["ai_status"] = self.ai_detector.status()
+        out["guard_status"] = self.elastic_guard.status(snap)
         return out
 
     def get_raw_processes(self) -> list[dict[str, Any]]:
@@ -118,7 +140,7 @@ class MemScopeApp:
             if self._stop_event.wait(interval):
                 break
             try:
-                self.sample_once(trigger_auto_ai=True)
+                self.sample_once(trigger_auto_ai=True, trigger_guard=True)
             except Exception:
                 # 单次采样异常不中断守护线程
                 time.sleep(1.0)
@@ -210,6 +232,15 @@ def _make_handler(app: MemScopeApp):
                 })
                 return
 
+            if path == "/api/guard/status":
+                snap = app.get_latest_snapshot()
+                limit = int(qs.get("limit", ["15"])[0])
+                self._send_json({
+                    "status": app.elastic_guard.status(snap),
+                    "events": app.storage.list_guard_events(limit=limit),
+                })
+                return
+
             if path == "/api/health":
                 self._send_json({"ok": True, "ts": time.time()})
                 return
@@ -236,8 +267,29 @@ def _make_handler(app: MemScopeApp):
                 self._send_json(res)
                 return
 
+            if path == "/api/guard/ensure-headroom":
+                min_win = body.get("min_win_gib")
+                min_commit = body.get("min_commit_gib")
+                min_wsl = body.get("min_wsl_gib")
+                force_reclaim = bool(body.get("force", False))
+                source = str(body.get("source", "api_ensure_headroom")).strip() or "api_ensure_headroom"
+                res = app.elastic_guard.ensure_headroom(
+                    min_win_gib=float(min_win) if min_win is not None else None,
+                    min_commit_gib=float(min_commit) if min_commit is not None else None,
+                    min_wsl_gib=float(min_wsl) if min_wsl is not None else None,
+                    force_reclaim=force_reclaim,
+                    trigger_source=source,
+                )
+                self._send_json(res)
+                return
+
+            if path == "/api/action/refresh-wsl":
+                snap = app.sample_once(trigger_auto_ai=False, trigger_guard=False, force_wsl_probe=True)
+                self._send_json({"ok": True, "wsl": snap["wsl"]})
+                return
+
             if path == "/api/ai/diagnose":
-                snap = app.sample_once(trigger_auto_ai=False)
+                snap = app.sample_once(trigger_auto_ai=False, trigger_guard=False, force_wsl_probe=True)
                 question = str(body.get("question", "")).strip()
                 auto_exec = bool(body.get("auto_execute_safe", False))
                 res = app.ai_detector.trigger_manual(

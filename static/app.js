@@ -347,6 +347,57 @@
         )
         .join("");
     }
+
+    // G21 主动弹性护航条
+    renderG21GuardBar(snap.guard_status);
+  }
+
+  function renderG21GuardBar(gs) {
+    if (!gs || !gs.g21) return;
+    const g = gs.g21;
+    $("chkElasticGuard").checked = Boolean(gs.enabled);
+    $("btnGuardRescue").disabled = Boolean(gs.in_progress);
+
+    const light = $("g21Light");
+    if (gs.in_progress) {
+      light.className = "g21-light is-warn";
+      light.textContent = "弹性自愈执行中...";
+    } else if (g.state === "blocked") {
+      light.className = "g21-light is-blocked";
+      light.textContent = "G21 红灯阻断";
+    } else if (g.state === "rescue" || g.state === "warning") {
+      light.className = "g21-light is-warn";
+      light.textContent = g.state === "rescue" ? "G21 逼近红线" : "G21 预警监控";
+    } else {
+      light.className = "g21-light is-ok";
+      light.textContent = "G21 绿灯放行";
+    }
+
+    const wslPart = g.wsl_running
+      ? (g.wsl_probed ? `WSL可用 ${g.wsl_avail_gib.toFixed(1)} / ${g.min_wsl_gib}G (缓存 ${g.wsl_cache_gib.toFixed(1)}G)` : "WSL 运行中")
+      : "WSL 已休眠 (0G)";
+    $("g21Metrics").textContent =
+      `Win可用 ${g.win_avail_gib.toFixed(2)} / ${g.min_win_gib}G · Commit余量 ${g.commit_avail_gib.toFixed(2)} / ${g.min_commit_gib}G · ${wslPart}`;
+
+    const recTxt = gs.reclaimed_bytes_24h > 0 ? ` · 累计净增 ${fmtBytes(gs.reclaimed_bytes_24h)}` : "";
+    const warmTxt = gs.kiri_warmup_active ? " · Kiri预热避让中" : "";
+    const lastTxt = gs.last_event ? ` · 最近: ${gs.last_event.level} ${fmtTime(gs.last_event.ts)}` : "";
+    $("g21Stats").textContent = `24h 弹性护航 ${gs.count_24h || 0} 次${recTxt}${warmTxt}${lastTxt}`;
+
+    const blockersEl = $("g21BlockersRow");
+    const blockers = g.hard_blockers || [];
+    if (!blockers.length) {
+      blockersEl.classList.add("hidden");
+      blockersEl.innerHTML = "";
+    } else {
+      blockersEl.classList.remove("hidden");
+      blockersEl.innerHTML = blockers
+        .map(
+          (b) =>
+            `<span class="blocker-chip" title="${escHtml(b.advice)}"><strong>${escHtml(b.name)}</strong><span class="mono">${escHtml(b.metric)}</span><span>${escHtml(b.advice)}</span></span>`
+        )
+        .join("");
+    }
   }
 
   function renderTreemapAndCategories(snap) {
@@ -1302,6 +1353,45 @@
         await refreshSnapshot(true);
       } finally {
         $("btnDropWslCache").disabled = false;
+      }
+    });
+
+    $("btnRefreshWsl").addEventListener("click", async () => {
+      $("btnRefreshWsl").disabled = true;
+      try {
+        await apiPost("/api/action/refresh-wsl", {});
+        toast("已刷新 WSL 内部内存透视", "ok");
+        await refreshSnapshot(false);
+      } finally {
+        $("btnRefreshWsl").disabled = false;
+      }
+    });
+
+    $("chkElasticGuard").addEventListener("change", async (e) => {
+      const res = await apiPost("/api/config", { elastic_guard_enabled: e.target.checked });
+      if (res.ok) {
+        state.config = res.config;
+        toast(
+          e.target.checked
+            ? "已开启 G21 主动弹性护航（低于安全垫自动无损回收，绝不杀进程）"
+            : "已暂停 G21 自动弹性护航",
+          "ok"
+        );
+        await refreshSnapshot(false);
+      }
+    });
+
+    $("btnGuardRescue").addEventListener("click", async () => {
+      $("btnGuardRescue").disabled = true;
+      try {
+        const res = await apiPost("/api/guard/ensure-headroom", {
+          force: true,
+          source: "manual_ui_rescue",
+        });
+        toast(res.summary || res.message || res.error || "弹性抢救完成", res.ready ? "ok" : "err");
+        await refreshSnapshot(false);
+      } finally {
+        $("btnGuardRescue").disabled = false;
       }
     });
 

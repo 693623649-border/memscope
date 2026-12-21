@@ -22,6 +22,19 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "auto_cleanup_enabled": False,
     "auto_cleanup_min_ram_pct": 75.0,
     "auto_cleanup_cooldown_sec": 600,
+    # G21 主动弹性护航（零 API 延迟本地分级无损自愈）
+    "elastic_guard_enabled": True,
+    "g21_min_win_gib": 8.0,
+    "g21_min_commit_gib": 20.0,
+    "g21_min_wsl_gib": 14.0,
+    "guard_l1_win_gib": 10.5,
+    "guard_l2_win_gib": 9.0,
+    "guard_l2_commit_gib": 22.0,
+    "guard_wsl_cache_gib": 2.0,
+    "guard_l1_cooldown_sec": 90,
+    "guard_l2_cooldown_sec": 45,
+    "wsl_probe_interval_sec": 120,
+    "kiri_warmup_watch_dir": r"E:\Deeplearning\harbor\runs",
     "sample_interval_sec": 3,
     "alert_ram_pct": 82.0,
     "alert_commit_pct": 85.0,
@@ -130,6 +143,9 @@ class ConfigStore:
                     "retention_hours",
                     "patrol_interval_min",
                     "auto_cleanup_cooldown_sec",
+                    "guard_l1_cooldown_sec",
+                    "guard_l2_cooldown_sec",
+                    "wsl_probe_interval_sec",
                 ):
                     try:
                         iv = int(v)
@@ -145,6 +161,10 @@ class ConfigStore:
                             iv = max(1, min(240, iv))
                         elif k == "auto_cleanup_cooldown_sec":
                             iv = max(60, min(7200, iv))
+                        elif k in ("guard_l1_cooldown_sec", "guard_l2_cooldown_sec"):
+                            iv = max(15, min(1800, iv))
+                        elif k == "wsl_probe_interval_sec":
+                            iv = max(65, min(900, iv))
                         else:
                             iv = max(50, iv)
                         cur[k] = iv
@@ -156,7 +176,26 @@ class ConfigStore:
                         cur[k] = round(fv, 1)
                     except (TypeError, ValueError):
                         pass
-                elif k in ("auto_ai_enabled", "scheduled_patrol_enabled", "auto_cleanup_enabled"):
+                elif k in (
+                    "g21_min_win_gib",
+                    "g21_min_commit_gib",
+                    "g21_min_wsl_gib",
+                    "guard_l1_win_gib",
+                    "guard_l2_win_gib",
+                    "guard_l2_commit_gib",
+                    "guard_wsl_cache_gib",
+                ):
+                    try:
+                        fv = max(0.5, min(128.0, float(v)))
+                        cur[k] = round(fv, 2)
+                    except (TypeError, ValueError):
+                        pass
+                elif k in (
+                    "auto_ai_enabled",
+                    "scheduled_patrol_enabled",
+                    "auto_cleanup_enabled",
+                    "elastic_guard_enabled",
+                ):
                     cur[k] = bool(v)
                 elif k == "api_provider":
                     if v in ("openai_compatible", "anthropic"):
