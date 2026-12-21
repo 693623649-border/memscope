@@ -1,0 +1,21 @@
+{
+  "api_provider": "openai_compatible",
+  "api_base_url": "http://127.0.0.1:3430/v1",
+  "api_key": "",
+  "api_model": "group/ember",
+  "api_reasoning_effort": "medium",
+  "auto_ai_enabled": false,
+  "scheduled_patrol_enabled": false,
+  "patrol_interval_min": 15,
+  "auto_cleanup_enabled": false,
+  "auto_cleanup_min_ram_pct": 75.0,
+  "auto_cleanup_cooldown_sec": 600,
+  "sample_interval_sec": 3,
+  "alert_ram_pct": 82.0,
+  "alert_commit_pct": 85.0,
+  "alert_nonpaged_mb": 1800,
+  "alert_growth_5m_mb": 600,
+  "ai_cooldown_sec": 300,
+  "ai_timeout_sec": 45,
+  "retention_hours": 24
+}

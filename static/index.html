@@ -1,0 +1,469 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MemScope · 核心内存透视与 AI 巡检</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- 顶部状态与高频操作栏 -->
+    <header class="topbar">
+      <div class="brand-area">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <div class="brand-text">
+          <span class="brand-name">MemScope</span>
+          <span class="brand-sub">核心内存透视</span>
+        </div>
+        <span id="liveBadge" class="status-pill is-live" title="实时后台采样状态">
+          <span class="dot"></span>
+          <span id="liveBadgeText">实时 3s</span>
+        </span>
+        <span id="adminBadge" class="status-pill is-muted" title="权限级别">标准权限</span>
+      </div>
+
+      <div class="kpi-strip" aria-label="核心内存指标">
+        <div class="kpi-item">
+          <span class="kpi-label">物理已用</span>
+          <span id="kpiPhys" class="kpi-val mono">--</span>
+        </div>
+        <div class="kpi-divider"></div>
+        <div class="kpi-item">
+          <span class="kpi-label">提交内存 Commit</span>
+          <span id="kpiCommit" class="kpi-val mono">--</span>
+        </div>
+        <div class="kpi-divider"></div>
+        <div class="kpi-item">
+          <span class="kpi-label">内核非分页池</span>
+          <span id="kpiNonPaged" class="kpi-val mono">--</span>
+        </div>
+        <div class="kpi-divider"></div>
+        <div class="kpi-item">
+          <span class="kpi-label">隐藏/共享/驱动</span>
+          <span id="kpiHidden" class="kpi-val mono">--</span>
+        </div>
+      </div>
+
+      <div class="toolbar-actions">
+        <button id="btnPause" class="btn btn-ghost" type="button" title="暂停或恢复界面自动刷新">暂停</button>
+        <button id="btnTrimAll" class="btn btn-ghost" type="button" title="对非受保护进程安全回收闲置工作集（不关闭任何程序）">安全瘦身</button>
+        <button id="btnDiagnoseNow" class="btn btn-primary" type="button">立即 AI 诊断</button>
+        <button id="btnConfig" class="btn btn-outline" type="button">
+          <span id="apiDot" class="api-dot"></span>
+          <span>API 配置</span>
+        </button>
+      </div>
+    </header>
+
+    <main class="main-grid">
+      <!-- 第一排：100% 物理内存账本与 Commit 水位条 + 本地哨兵告警 -->
+      <section class="panel ledger-panel">
+        <div class="panel-head">
+          <div class="panel-title-group">
+            <h2>100% 物理内存去向账本</h2>
+            <span id="ledgerSummary" class="panel-hint mono">正在采集 Windows 内核页表...</span>
+          </div>
+          <div class="ledger-meta mono">
+            <span id="metaCounts">-- 进程 · -- 线程 · -- 句柄</span>
+            <span id="metaTime">--:--:--</span>
+          </div>
+        </div>
+
+        <div id="physStackedBar" class="stacked-bar" role="img" aria-label="物理内存用途分段条"></div>
+        <div id="physLegend" class="stacked-legend"></div>
+
+        <div class="commit-row">
+          <div class="commit-label-group">
+            <span class="commit-title">虚拟提交水位 (Commit Charge)</span>
+            <span id="commitDetail" class="commit-detail mono">--</span>
+          </div>
+          <div class="commit-bar-wrap">
+            <div class="commit-bar-track">
+              <div id="commitProcsFill" class="commit-fill-procs"></div>
+              <div id="commitKernelFill" class="commit-fill-kernel"></div>
+              <div id="commitPhysMarker" class="commit-phys-marker" title="物理内存总量刻度线"></div>
+            </div>
+          </div>
+        </div>
+
+        <div id="alertsStrip" class="alerts-strip"></div>
+      </section>
+
+      <!-- 第二排：左侧用途 Treemap + 分类排行，右侧外部 API 模型实时检测 -->
+      <section class="split-row">
+        <div class="panel treemap-panel">
+          <div class="panel-head">
+            <div class="panel-title-group">
+              <h2>内存用途分布图</h2>
+              <span id="treemapFilterHint" class="panel-hint">点击任意区块筛选下方进程明细</span>
+            </div>
+            <div class="segmented" role="tablist" aria-label="视图指标切换">
+              <button class="seg-btn is-active" data-metric="private_ws_bytes" type="button">独占物理</button>
+              <button class="seg-btn" data-metric="commit_bytes" type="button">Commit 提交</button>
+              <button class="seg-btn" data-metric="delta_5m_bytes" type="button">5m 增长</button>
+            </div>
+          </div>
+
+          <div class="treemap-stage">
+            <div id="treemapContainer" class="treemap-canvas"></div>
+          </div>
+
+          <div id="categoryBars" class="category-bars"></div>
+        </div>
+
+        <aside class="panel ai-panel">
+          <div class="panel-head">
+            <div class="panel-title-group">
+              <h2>外部 API 实时检测与清理</h2>
+              <span id="aiModelBadge" class="panel-hint mono">未配置模型</span>
+            </div>
+            <div class="ai-head-controls">
+              <select id="quickEffortSelect" class="select-xs mono" title="切换模型推理强度 (Effort)">
+                <option value="">effort: 默认</option>
+                <option value="none">effort: none</option>
+                <option value="minimal">effort: minimal</option>
+                <option value="low">effort: low</option>
+                <option value="medium">effort: medium</option>
+                <option value="high">effort: high</option>
+                <option value="xhigh">effort: xhigh</option>
+                <option value="max">effort: max</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="patrol-strip">
+            <label class="toggle-wrap" title="本地哨兵检测到物理高水位、Commit 逼近上限或内存突增时自动触发中文诊断">
+              <input id="chkAutoAi" type="checkbox" />
+              <span class="toggle-track"></span>
+              <span class="toggle-text">异常触发</span>
+            </label>
+            <label class="toggle-wrap" title="按固定周期定期调用外部模型体检并输出清理方案">
+              <input id="chkScheduledPatrol" type="checkbox" />
+              <span class="toggle-track"></span>
+              <span class="toggle-text">定期巡检</span>
+            </label>
+            <select id="quickPatrolMin" class="select-xs mono" title="定期巡检周期">
+              <option value="5">每 5m</option>
+              <option value="15">每 15m</option>
+              <option value="30">每 30m</option>
+              <option value="60">每 60m</option>
+            </select>
+            <label class="toggle-wrap" title="当巡检且内存超过阈值时，自动执行模型给出的无损安全工具（工作集瘦身/WSL页缓存回收，绝不自动杀进程）">
+              <input id="chkAutoCleanup" type="checkbox" />
+              <span class="toggle-track"></span>
+              <span class="toggle-text">自动安全清理</span>
+            </label>
+          </div>
+
+          <div class="ai-quick-row">
+            <button class="chip-btn" data-prompt="" data-auto-exec="0" type="button">中文体检 + 方案</button>
+            <button class="chip-btn chip-accent" data-prompt="请立即诊断当前内存并输出最有效的无损清理工具方案。" data-auto-exec="1" type="button">一键检测并安全清理</button>
+            <button class="chip-btn" data-prompt="请重点解释我当前隐藏内存、Commit提交差值和WSL/虚拟机占用到底是怎么回事，并给出清理方案。" data-auto-exec="0" type="button">深挖隐藏内存</button>
+          </div>
+
+          <form id="aiAskForm" class="ai-ask-form">
+            <input id="aiQuestionInput" type="text" placeholder="结合当前实时内存快照向外部模型提问..." autocomplete="off" />
+            <button id="btnAiAsk" class="btn btn-primary btn-sm" type="submit">发送</button>
+          </form>
+
+          <div id="aiStatusLine" class="ai-status-line">
+            <span id="aiStatusText">就绪 · 可点击上方按钮或开启自动巡检</span>
+            <span id="aiCooldownText" class="mono"></span>
+          </div>
+
+          <div id="aiReportBody" class="ai-report-body">
+            <div class="ai-empty">
+              <p>尚未生成外部模型诊断报告。</p>
+              <p class="muted">先点击右上角「API 配置」填入 DeepSeek / OpenAI / OpenRouter / 本地 Ollama 等兼容接口，即可在内存异常飙高时自动或手动剖析元凶。</p>
+            </div>
+          </div>
+
+          <div class="ai-history-bar">
+            <span class="ai-history-label">历史诊断</span>
+            <select id="aiHistorySelect" class="select-sm">
+              <option value="">暂无记录</option>
+            </select>
+          </div>
+        </aside>
+      </section>
+
+      <!-- 第三排：趋势折线图 + 隐藏内存账单与 WSL2 内部透视 -->
+      <section class="split-row split-row-secondary">
+        <div class="panel chart-panel">
+          <div class="panel-head">
+            <div class="panel-title-group">
+              <h2>实时内存趋势与泄漏追踪</h2>
+              <span id="trendDeltaHint" class="panel-hint mono">采样积累中...</span>
+            </div>
+            <div class="segmented" id="historyRangeSeg">
+              <button class="seg-btn" data-mins="5" type="button">5m</button>
+              <button class="seg-btn is-active" data-mins="30" type="button">30m</button>
+              <button class="seg-btn" data-mins="120" type="button">2h</button>
+              <button class="seg-btn" data-mins="1440" type="button">24h</button>
+            </div>
+          </div>
+          <div class="chart-legend">
+            <span class="lg-item"><i style="background:#38BDF8"></i>物理已用</span>
+            <span class="lg-item"><i style="background:#F59E0B"></i>Commit 提交</span>
+            <span class="lg-item"><i style="background:#2DD4BF"></i>WSL (vmmem)</span>
+            <span class="lg-item"><i style="background:#EF4444"></i>内核非分页池</span>
+            <span class="lg-item lg-dashed"><i></i>物理总容量</span>
+          </div>
+          <div class="chart-wrap">
+            <canvas id="trendCanvas"></canvas>
+            <div id="chartTooltip" class="chart-tooltip hidden"></div>
+          </div>
+        </div>
+
+        <div class="panel inspect-panel">
+          <div class="panel-head">
+            <div class="panel-title-group">
+              <h2>隐藏内存对账与 WSL2 透视</h2>
+              <span class="panel-hint">定位任务管理器看不清的系统级占用</span>
+            </div>
+            <button id="btnPurgeStandby" class="btn btn-ghost btn-sm" type="button" title="清理 Windows Standby 备用文件缓存（需要管理员权限）">清 Standby 缓存</button>
+          </div>
+
+          <div class="reconcile-grid" id="reconcileGrid"></div>
+
+          <div class="sub-section">
+            <div class="sub-head">
+              <span>提交膨胀黑洞 (Commit 远大于物理独占)</span>
+              <span class="muted">常见于虚拟机 / 模拟器 / 换出泄漏</span>
+            </div>
+            <div id="commitGapsList" class="mini-list"></div>
+          </div>
+
+          <div class="sub-section">
+            <div class="sub-head">
+              <span>WSL2 Linux 内部透视</span>
+              <div class="wsl-head-right">
+                <span id="wslMetaHint" class="mono muted">检测中</span>
+                <button id="btnDropWslCache" class="btn btn-ghost btn-xs" type="button" title="无损执行 drop_caches 释放 Linux 页缓存，不会关闭 WSL 或中断任务">回收 Linux 缓存</button>
+              </div>
+            </div>
+            <div id="wslBody" class="wsl-body"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 第四排：全机应用分组与单进程控制表 -->
+      <section class="panel table-panel">
+        <div class="panel-head table-head-wrap">
+          <div class="panel-title-group">
+            <h2>应用用途与进程明细</h2>
+            <span id="tableCountHint" class="panel-hint mono">--</span>
+          </div>
+          <div class="table-controls">
+            <input id="searchInput" class="input-sm" type="search" placeholder="搜索进程名 / 路径..." />
+            <select id="categoryFilter" class="select-sm">
+              <option value="all">全部用途</option>
+            </select>
+            <select id="sortSelect" class="select-sm">
+              <option value="private_ws_bytes">按独占物理排序</option>
+              <option value="commit_bytes">按 Commit 提交排序</option>
+              <option value="commit_gap_bytes">按提交膨胀差值排序</option>
+              <option value="delta_5m_bytes">按 5m 净增量排序</option>
+              <option value="handles">按句柄数排序</option>
+            </select>
+            <label class="chk-inline">
+              <input id="chkOnlyGrowing" type="checkbox" />
+              <span>仅看增长</span>
+            </label>
+            <button id="btnClearFilter" class="btn btn-ghost btn-sm hidden" type="button">清除筛选</button>
+          </div>
+        </div>
+
+        <div class="table-scroll">
+          <table class="proc-table">
+            <thead>
+              <tr>
+                <th class="col-name">应用 / 进程组</th>
+                <th class="col-cat">用途</th>
+                <th class="col-num">进程数</th>
+                <th class="col-num">独占物理 WS</th>
+                <th class="col-num">Commit 提交</th>
+                <th class="col-num">提交差值</th>
+                <th class="col-num">5m 增量</th>
+                <th class="col-num">句柄数</th>
+                <th class="col-act">安全操作</th>
+              </tr>
+            </thead>
+            <tbody id="procTableBody"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- 悬浮提示层 -->
+  <div id="treemapTooltip" class="floating-tooltip hidden"></div>
+  <!-- 操作反馈 Toast -->
+  <div id="toastStack" class="toast-stack" aria-live="polite"></div>
+
+  <!-- 外部 API 与哨兵阈值配置弹窗 -->
+  <div id="configModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="configModalTitle">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="configModalTitle">外部 API 模型与哨兵配置</h3>
+        <button id="btnCloseConfig" class="btn-icon" type="button" aria-label="关闭">&times;</button>
+      </div>
+
+      <form id="configForm" class="modal-body">
+        <div class="preset-bar">
+          <span class="preset-label">快捷预设：</span>
+          <button type="button" class="chip-btn chip-accent" data-preset="magpie_ember">Magpie · group/ember</button>
+          <button type="button" class="chip-btn" data-preset="deepseek">DeepSeek</button>
+          <button type="button" class="chip-btn" data-preset="openai">OpenAI</button>
+          <button type="button" class="chip-btn" data-preset="openrouter">OpenRouter</button>
+          <button type="button" class="chip-btn" data-preset="siliconflow">硅基流动</button>
+          <button type="button" class="chip-btn" data-preset="ollama">本地 Ollama</button>
+          <button type="button" class="chip-btn" data-preset="anthropic">Anthropic</button>
+        </div>
+
+        <div class="form-grid">
+          <label class="field">
+            <span>接口协议</span>
+            <select id="cfgProvider">
+              <option value="openai_compatible">OpenAI 兼容 (/v1/chat/completions)</option>
+              <option value="anthropic">Anthropic 兼容 (/v1/messages)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>推理强度 (Effort)</span>
+            <select id="cfgEffort">
+              <option value="">默认（不传 effort）</option>
+              <option value="none">none（关闭思考）</option>
+              <option value="minimal">minimal（极简）</option>
+              <option value="low">low（低 · 快速）</option>
+              <option value="medium">medium（中 · 均衡推荐）</option>
+              <option value="high">high（高 · 深度分析）</option>
+              <option value="xhigh">xhigh（极高）</option>
+              <option value="max">max（最大）</option>
+            </select>
+          </label>
+          <div class="field field-full">
+            <div class="field-head-row">
+              <label for="cfgModel">模型名称 (Model) <small class="muted">Magpie 路由组用 group/ember（粘贴 ember · routing group 自动转换）</small></label>
+              <button id="btnFetchModels" type="button" class="btn btn-outline btn-xs">从网关拉取模型列表</button>
+            </div>
+            <input id="cfgModel" type="text" placeholder="如 group/ember / deepseek-chat / gpt-4o-mini" required />
+            <div id="modelPickerStatus" class="model-picker-status hidden"></div>
+            <div id="modelPickerBox" class="model-picker hidden">
+              <div class="model-picker-bar">
+                <input id="modelPickerFilter" type="search" placeholder="筛选已拉取的模型或路由组..." autocomplete="off" />
+                <button id="btnClosePicker" type="button" class="btn-icon" title="收起列表">&times;</button>
+              </div>
+              <div id="modelPickerGroups" class="model-picker-groups"></div>
+              <div id="modelPickerList" class="model-picker-list"></div>
+            </div>
+          </div>
+          <label class="field field-full">
+            <span>API Base URL</span>
+            <input id="cfgBaseUrl" type="url" placeholder="http://127.0.0.1:3430/v1" required />
+          </label>
+          <div class="field field-full">
+            <div class="field-head-row">
+              <label for="cfgApiKey">API Key <small id="cfgKeyHint" class="muted"></small></label>
+              <button id="btnClearKey" type="button" class="link-btn">清空已存密钥</button>
+            </div>
+            <input id="cfgApiKey" type="password" placeholder="留空表示保持当前密钥不变；本地 Ollama 可不填" autocomplete="new-password" />
+          </div>
+        </div>
+
+        <div class="divider-line"></div>
+        <div class="section-mini-title">本地哨兵阈值与自动触发控制</div>
+        <div class="form-grid form-grid-3">
+          <label class="field">
+            <span>物理内存告警 (%)</span>
+            <input id="cfgRamPct" type="number" min="40" max="98" step="1" />
+          </label>
+          <label class="field">
+            <span>Commit 告警 (%)</span>
+            <input id="cfgCommitPct" type="number" min="40" max="98" step="1" />
+          </label>
+          <label class="field">
+            <span>非分页池告警 (MB)</span>
+            <input id="cfgNonPagedMb" type="number" min="256" max="16384" step="100" />
+          </label>
+          <label class="field">
+            <span>5分钟净增告警 (MB)</span>
+            <input id="cfgGrowthMb" type="number" min="100" max="8192" step="50" />
+          </label>
+          <label class="field">
+            <span>自动 AI 冷却 (秒)</span>
+            <input id="cfgCooldown" type="number" min="30" max="3600" step="30" />
+          </label>
+          <label class="field">
+            <span>后台采样间隔 (秒)</span>
+            <input id="cfgInterval" type="number" min="2" max="30" step="1" />
+          </label>
+        </div>
+
+        <div class="divider-line"></div>
+        <div class="section-mini-title">定期巡检与智能安全清理设置</div>
+        <div class="form-grid form-grid-3">
+          <label class="field">
+            <span>定期巡检间隔 (分钟)</span>
+            <input id="cfgPatrolMin" type="number" min="1" max="240" step="1" />
+          </label>
+          <label class="field">
+            <span>自动清理触发水位 (%)</span>
+            <input id="cfgAutoCleanRam" type="number" min="40" max="95" step="1" />
+          </label>
+          <label class="field">
+            <span>自动清理冷却 (秒)</span>
+            <input id="cfgAutoCleanCooldown" type="number" min="60" max="7200" step="60" />
+          </label>
+        </div>
+
+        <label class="chk-block">
+          <input id="cfgAutoAi" type="checkbox" />
+          <span>启用异常哨兵触发：当出现高水位/泄漏/Commit告警时自动调用外部 API（遵守冷却期）</span>
+        </label>
+        <label class="chk-block">
+          <input id="cfgScheduledPatrol" type="checkbox" />
+          <span>启用定期模型巡检：每隔设定分钟自动调用模型做中文体检并生成智能清理方案</span>
+        </label>
+        <label class="chk-block">
+          <input id="cfgAutoCleanup" type="checkbox" />
+          <span>允许巡检时自动执行无损安全清理（仅工作集瘦身/WSL页缓存回收/Standby清理，绝不自动杀进程）</span>
+        </label>
+
+        <div id="testResultBox" class="test-result hidden"></div>
+
+        <div class="modal-foot">
+          <button id="btnTestApi" class="btn btn-outline" type="button">测试连接</button>
+          <div class="foot-right">
+            <button id="btnCancelConfig" class="btn btn-ghost" type="button">取消</button>
+            <button id="btnSaveConfig" class="btn btn-primary" type="submit">保存配置</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 危险操作二次确认框 -->
+  <div id="confirmModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card modal-card-sm">
+      <div class="modal-head">
+        <h3 id="confirmTitle">确认操作</h3>
+        <button id="btnCloseConfirm" class="btn-icon" type="button">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p id="confirmMessage" class="confirm-text"></p>
+        <div class="modal-foot">
+          <span></span>
+          <div class="foot-right">
+            <button id="btnCancelConfirm" class="btn btn-ghost" type="button">取消</button>
+            <button id="btnOkConfirm" class="btn btn-danger" type="button">确认执行</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
