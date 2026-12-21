@@ -302,14 +302,14 @@ class MemScopeTestSuite(unittest.TestCase):
                 self.assertEqual(_MockLLMHandler.last_payload.get("model"), "group/ember")
                 self.assertEqual(_MockLLMHandler.last_payload.get("reasoning_effort"), "high")
 
-            # 5. 手动触发外部 AI 诊断（校验中文剥离JSON、方案解析、受保护过滤与manual_only强锁）
+            # 5. 手动触发外部 AI 诊断（校验中文剥离JSON、方案解析、受保护过滤、manual_only强锁及免批自动执行）
             diag_req = urllib.request.Request(
                 f"{base}/api/ai/diagnose",
                 data=json.dumps({"question": "哪些进程占了最多Commit？"}).encode("utf-8"),
                 headers={"Content-Type": "application/json"},
                 method="POST",
             )
-            with urllib.request.urlopen(diag_req, timeout=5) as r:
+            with urllib.request.urlopen(diag_req, timeout=10) as r:
                 diag_res = json.loads(r.read().decode("utf-8"))
                 self.assertTrue(diag_res["ok"])
                 rep = diag_res["report"]
@@ -322,8 +322,13 @@ class MemScopeTestSuite(unittest.TestCase):
                 self.assertEqual(actions[0]["risk"], "safe")
                 self.assertEqual(actions[1]["tool"], "suggest_close_process")
                 self.assertEqual(actions[1]["risk"], "manual_only")
+                # 默认 auto_cleanup_enabled=True，模型产出方案后无需批准即自动执行无损 safe 动作
+                self.assertIsNotNone(diag_res.get("auto_execution"))
+                self.assertTrue(diag_res["auto_execution"]["ok"])
+                self.assertEqual(len(diag_res["auto_execution"]["execution"]["steps"]), 1)
+                self.assertEqual(len(rep["executions"]), 1)
 
-            # 5.5 执行该报告的无损安全清理方案（验证实测前后对比并落盘 executions）
+            # 5.5 也可手动再次触发执行该报告的无损安全清理方案（验证累计落盘 executions）
             exec_req = urllib.request.Request(
                 f"{base}/api/ai/execute-plan",
                 data=json.dumps({"report_id": rep["id"]}).encode("utf-8"),
@@ -334,7 +339,7 @@ class MemScopeTestSuite(unittest.TestCase):
                 exec_res = json.loads(r.read().decode("utf-8"))
                 self.assertTrue(exec_res["ok"])
                 self.assertEqual(len(exec_res["execution"]["steps"]), 1)  # 仅执行了 safe 工具，绝不执行 manual_only
-                self.assertGreaterEqual(len(exec_res["report"]["executions"]), 1)
+                self.assertGreaterEqual(len(exec_res["report"]["executions"]), 2)
 
             # 6. 验证自动哨兵触发一次后冷却期生效（不会连续刷爆 API）
             count_before = _MockLLMHandler.call_count

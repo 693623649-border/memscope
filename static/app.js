@@ -947,11 +947,11 @@
         const ss = nextSec % 60;
         $("aiStatusText").textContent =
           `定期巡检已开（下次 ${mm}m${String(ss).padStart(2, "0")}s）` +
-          (aiStatus.auto_cleanup_enabled ? " · 超水位自动安全清理" : " · 仅出方案不自动执行");
+          (aiStatus.auto_cleanup_enabled ? " · 方案免批自动执行" : " · 仅出方案需手动点执行");
       } else {
         $("aiStatusText").textContent = aiStatus.auto_ai_enabled
-          ? "异常哨兵已开启 · 可手动或等待异常触发"
-          : "就绪 · 可手动体检或开启定期巡检清理";
+          ? (aiStatus.auto_cleanup_enabled ? "异常哨兵已开 · 方案免批自动执行" : "异常哨兵已开 · 仅出方案")
+          : "就绪 · 可手动体检或开启定期巡检";
       }
 
       $("aiCooldownText").textContent =
@@ -983,6 +983,9 @@
         const actions = Array.isArray(plan.actions) ? plan.actions : [];
         const safeCount = actions.filter((a) => a.risk === "safe" && !a.requires_admin).length;
 
+        const execs = Array.isArray(active.executions) ? active.executions : [];
+        const hasExecuted = execs.length > 0;
+
         let planHtml = "";
         if (actions.length) {
           const rowsHtml = actions
@@ -995,7 +998,7 @@
                 : "";
               const expTxt = act.expected_reclaim_mb ? `预计回收 ~${act.expected_reclaim_mb} MB` : "";
               const btnHtml = isSafe
-                ? `<button type="button" class="btn btn-outline btn-xs" data-exec-report="${active.id}" data-exec-idx="${act.index}" ${act.requires_admin ? "disabled title='需管理员权限'" : ""}>${act.requires_admin ? "需管理员" : "执行"}</button>`
+                ? `<button type="button" class="btn btn-outline btn-xs" data-exec-report="${active.id}" data-exec-idx="${act.index}" ${act.requires_admin ? "disabled title='需管理员权限'" : ""}>${act.requires_admin ? "需管理员" : (hasExecuted ? "重跑" : "执行")}</button>`
                 : `<button type="button" class="btn btn-ghost btn-xs" data-locate-group="${escHtml(act.args?.group_key || "")}">定位进程</button>`;
               return `
                 <div class="plan-action-row">
@@ -1017,14 +1020,12 @@
             <div class="plan-card">
               <div class="plan-head">
                 <span class="plan-title">智能清理方案：${escHtml(plan.plan_title || "模型推荐动作")}</span>
-                ${safeCount > 0 ? `<button type="button" class="btn btn-primary btn-xs" data-exec-all="${active.id}">一键执行全部无损方案 (${safeCount})</button>` : ""}
+                ${safeCount > 0 ? `<button type="button" class="btn ${hasExecuted ? "btn-outline" : "btn-primary"} btn-xs" data-exec-all="${active.id}">${hasExecuted ? `再次执行全部无损 (${safeCount})` : `一键执行全部无损 (${safeCount})`}</button>` : ""}
               </div>
               ${rowsHtml}
             </div>
           `;
         }
-
-        const execs = Array.isArray(active.executions) ? active.executions : [];
         const execHtml = execs
           .slice()
           .reverse()
@@ -1509,8 +1510,8 @@
         state.config = res.config;
         toast(
           e.target.checked
-            ? `已开启自动无损安全清理（物理内存 >= ${res.config.auto_cleanup_min_ram_pct}% 时自动执行，绝不杀进程）`
-            : "已关闭自动安全清理（改为仅生成方案）",
+            ? "已开启方案免批自动执行（模型产出无损方案后立即自动清理，无需批准）"
+            : "已关闭免批自动执行（改为生成方案后手动点击执行）",
           "ok"
         );
         await refreshAiReports();

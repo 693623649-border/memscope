@@ -167,10 +167,10 @@
               <option value="30">每 30m</option>
               <option value="60">每 60m</option>
             </select>
-            <label class="toggle-wrap" title="当巡检且内存超过阈值时，自动执行模型给出的无损安全工具（工作集瘦身/WSL页缓存回收，绝不自动杀进程）">
-              <input id="chkAutoCleanup" type="checkbox" />
+            <label class="toggle-wrap" title="开启后模型生成的无损安全清理方案将立即自动执行，无需人工批准（仅工作集瘦身/WSL页缓存回收/Standby清理，绝不自动杀进程）">
+              <input id="chkAutoCleanup" type="checkbox" checked />
               <span class="toggle-track"></span>
-              <span class="toggle-text">自动安全清理</span>
+              <span class="toggle-text">方案免批自动执行</span>
             </label>
           </div>
 
@@ -447,7 +447,7 @@
         </label>
         <label class="chk-block">
           <input id="cfgAutoCleanup" type="checkbox" />
-          <span>允许巡检时自动执行无损安全清理（仅工作集瘦身/WSL页缓存回收/Standby清理，绝不自动杀进程）</span>
+          <span>方案免批自动执行：模型产出无损安全清理方案后立即自动执行，无需人工批准（绝不自动杀进程）</span>
         </label>
 
         <div id="testResultBox" class="test-result hidden"></div>

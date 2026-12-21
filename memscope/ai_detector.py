@@ -12,6 +12,7 @@ import urllib.error
 import urllib.request
 
 from .config import ConfigStore, normalize_model_name
+from .elastic_guard import is_kiri_warmup_active
 from .storage import MemoryStorage
 from .win32_mem import (
     PROTECTED_PROCESS_NAMES,
@@ -696,24 +697,18 @@ class ExternalAIDetector:
         base_url = str(cfg.get("api_base_url", ""))
         return bool(cfg.get("effective_api_key")) or _is_keyless_local_endpoint(base_url)
 
-    def _should_auto_cleanup(self, analysis: dict[str, Any], cfg: dict[str, Any]) -> bool:
-        if not cfg.get("auto_cleanup_enabled"):
+    def _should_auto_cleanup(self, analysis: dict[str, Any], cfg: dict[str, Any], trigger_type: str) -> bool:
+        if not cfg.get("auto_cleanup_enabled", True):
             return False
+        # 手动触发诊断且开启了「方案免批自动执行」时，无须等冷却期直接自动执行模型给出的无损方案
+        if trigger_type == "manual":
+            return True
         now = time.time()
-        cooldown = int(cfg.get("auto_cleanup_cooldown_sec", 600))
+        cooldown = int(cfg.get("auto_cleanup_cooldown_sec", 120))
         with self._lock:
             if self._last_auto_cleanup_ts and (now - self._last_auto_cleanup_ts < cooldown):
                 return False
-        sys_mem = analysis["system"]
-        wsl = analysis.get("wsl") or {}
-        min_ram_pct = float(cfg.get("auto_cleanup_min_ram_pct", 75.0))
-        commit_thresh = float(cfg.get("alert_commit_pct", 85.0))
-        wsl_cache = int(wsl.get("buffers_bytes", 0)) + int(wsl.get("cached_bytes", 0))
-        return (
-            float(sys_mem["memory_load_pct"]) >= min_ram_pct
-            or float(sys_mem["commit_pct"]) >= commit_thresh
-            or wsl_cache >= int(1.5 * GB)
-        )
+        return True
 
     def maybe_trigger_auto(
         self,
@@ -869,19 +864,17 @@ class ExternalAIDetector:
             with self._lock:
                 self._last_error = ""
 
-            # 检查是否需要自动执行方案中的无损安全清理工具
+            # 只要开启了「方案免批自动执行」（或手动显式勾选），模型产出无损安全方案后立即自动执行，无需人工批准
             auto_exec_result: dict[str, Any] | None = None
             safe_actions = [
                 a for a in plan_obj.get("actions", [])
                 if a.get("risk") == "safe" and not a.get("requires_admin")
             ]
-            should_run = force_exec_safe or (
-                trigger_type in ("auto", "scheduled")
-                and bool(safe_actions)
-                and self._should_auto_cleanup(analysis, cfg)
+            should_run = bool(safe_actions) and (
+                force_exec_safe or self._should_auto_cleanup(analysis, cfg, trigger_type)
             )
-            if should_run and safe_actions:
-                mode = "manual" if force_exec_safe else "auto"
+            if should_run:
+                mode = "auto"
                 auto_exec_result = self.execute_report_plan(report["id"], action_index=None, mode=mode)
                 if auto_exec_result.get("report"):
                     report = auto_exec_result["report"]
@@ -958,9 +951,21 @@ class ExternalAIDetector:
                 if tool == "trim_group_working_set":
                     res = trim_group_working_sets(raw_procs, str(args.get("group_key", "")))
                 elif tool == "trim_all_idle_working_sets":
-                    res = trim_all_safe_working_sets(raw_procs, min_mb=float(args.get("min_mb", 50)))
+                    res = trim_all_safe_working_sets(
+                        raw_procs, min_mb=float(args.get("min_mb", 50)), protect_foreground=True
+                    )
                 elif tool == "drop_wsl_page_cache":
-                    res = drop_wsl_page_cache(timeout=6.0)
+                    cfg_cur = self.config_store.get_internal()
+                    warmup_active, warmup_file = is_kiri_warmup_active(
+                        str(cfg_cur.get("kiri_warmup_watch_dir", ""))
+                    )
+                    if warmup_active:
+                        res = {
+                            "ok": False,
+                            "message": f"检测到 Kiri 冷启预热标记 ({warmup_file})，按安全基线暂缓清 WSL 缓存",
+                        }
+                    else:
+                        res = drop_wsl_page_cache(timeout=6.0)
                 elif tool == "purge_standby_cache":
                     res = purge_standby_list()
                 else:
