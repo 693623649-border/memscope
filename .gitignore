@@ -1,0 +1,7 @@
+config.json
+memscope.db
+memscope.db-wal
+memscope.db-shm
+__pycache__/
+*.pyc
+.pytest_cache/
