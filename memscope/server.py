@@ -15,9 +15,10 @@ from urllib.parse import parse_qs, urlparse
 from .ai_detector import ExternalAIDetector, evaluate_local_alerts
 from .classifier import build_snapshot_analysis
 from .config import ConfigStore
-from .elastic_guard import ElasticMemoryGuard
+from .elastic_guard import ElasticMemoryGuard, detect_training_workload
 from .storage import MemoryStorage
 from .win32_mem import (
+    DESKTOP_ONLY_TRIM_ALLOWLIST,
     Win32MemoryCollector,
     drop_wsl_page_cache,
     purge_standby_list,
@@ -71,8 +72,16 @@ class MemScopeApp:
         cfg = self.config_store.get_internal()
         sys_mem = self.collector.collect_system_memory()
         procs = self.collector.collect_processes()
+        tctx = detect_training_workload(
+            str(cfg.get("kiri_warmup_watch_dir", "")),
+            processes=procs,
+            mode=str(cfg.get("training_safe_mode", "auto")),
+        )
         has_vmmem = any(p["name_lower"] in ("vmmemwsl", "vmmem") for p in procs)
         wsl_interval = float(cfg.get("wsl_probe_interval_sec", 120))
+        # 训练期拉长 WSL 探测至至少 300s（仅主动点击刷新才即时查），最大程度零打扰 WSL/Kiri
+        if tctx["training_active"]:
+            wsl_interval = max(wsl_interval, 300.0)
         wsl_info = self.collector.get_wsl_info(
             has_vmmem, force=force_wsl_probe, min_interval_sec=wsl_interval
         )
@@ -87,7 +96,7 @@ class MemScopeApp:
 
         deltas_5m, deltas_15m = self.storage.compute_group_deltas(cur_group_ws, sys_mem["timestamp"])
         analysis = build_snapshot_analysis(sys_mem, procs, wsl_info, deltas_5m, deltas_15m)
-        alerts = evaluate_local_alerts(analysis, cfg)
+        alerts = evaluate_local_alerts(analysis, cfg, training_active=tctx["training_active"])
         self.storage.record_snapshot(analysis)
 
         payload = {
@@ -307,10 +316,19 @@ def _make_handler(app: MemScopeApp):
                 return
 
             if path == "/api/action/drop-wsl-cache":
+                tctx = app.elastic_guard.get_training_context()
+                force_drop = bool(body.get("force", False))
+                if tctx["training_active"] and not force_drop:
+                    self._send_json({
+                        "ok": False,
+                        "blocked_by_training": True,
+                        "message": f"当前处于训练保护模式（{'; '.join(tctx['reasons'][:2])}），已阻止清理 WSL 页缓存以防 Kiri/容器超时。",
+                    })
+                    return
                 res = drop_wsl_page_cache(timeout=6.0)
                 if res.get("ok"):
                     time.sleep(0.3)
-                    app.sample_once(trigger_auto_ai=False)
+                    app.sample_once(trigger_auto_ai=False, trigger_guard=False, force_wsl_probe=True)
                 self._send_json(res)
                 return
 
@@ -331,8 +349,14 @@ def _make_handler(app: MemScopeApp):
 
             if path == "/api/action/trim-all":
                 min_mb = float(body.get("min_mb", 30.0))
-                res = trim_all_safe_working_sets(app.get_raw_processes(), min_mb=min_mb)
-                app.sample_once(trigger_auto_ai=False)
+                tctx = app.elastic_guard.get_training_context()
+                res = trim_all_safe_working_sets(
+                    app.get_raw_processes(),
+                    min_mb=min_mb,
+                    protect_foreground=True,
+                    allowlist_only=DESKTOP_ONLY_TRIM_ALLOWLIST if tctx["training_active"] else None,
+                )
+                app.sample_once(trigger_auto_ai=False, trigger_guard=False)
                 self._send_json(res)
                 return
 
@@ -360,7 +384,8 @@ def _make_handler(app: MemScopeApp):
 
 class MemScopeHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    # Windows 上严禁 allow_reuse_address=True，避免双进程同端口撞车双倍触发清理
+    allow_reuse_address = False
 
 
 def create_server(app: MemScopeApp, host: str = "127.0.0.1", port: int = 18765) -> MemScopeHTTPServer:

@@ -9,14 +9,27 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 import urllib.request
 
 from memscope.ai_detector import evaluate_local_alerts, parse_model_response
 from memscope.classifier import classify_process
 from memscope.config import normalize_model_name
-from memscope.elastic_guard import evaluate_g21_status, identify_hard_blockers, is_kiri_warmup_active
+from memscope.elastic_guard import (
+    detect_training_workload,
+    evaluate_g21_status,
+    identify_hard_blockers,
+    is_kiri_warmup_active,
+)
 from memscope.server import MemScopeApp, create_server
-from memscope.win32_mem import terminate_process_safe, trim_process_working_set
+from memscope.win32_mem import (
+    PROTECTED_PROCESS_NAMES,
+    acquire_single_instance_mutex,
+    release_single_instance_mutex,
+    terminate_process_safe,
+    trim_group_working_sets,
+    trim_process_working_set,
+)
 
 
 class _MockLLMHandler(BaseHTTPRequestHandler):
@@ -161,6 +174,75 @@ class MemScopeTestSuite(unittest.TestCase):
         self.assertTrue(active)
         self.assertIn("kiri-restart-20261222.json", found)
 
+        # 验证高 WinAvail (14 GiB) + 高 WSL 缓存 (4 GiB) 时绝不误触发 L1/L2 清理
+        healthy_wsl_snap = {
+            "reconciliation": {
+                "avail_phys_bytes": int(14.0 * GIB),
+                "commit_total_bytes": int(24.0 * GIB),
+                "commit_limit_bytes": int(49.0 * GIB),
+            },
+            "wsl": {
+                "running": True,
+                "available": True,
+                "mem_available_bytes": int(16.0 * GIB),
+                "buffers_bytes": int(3.0 * GIB),
+                "cached_bytes": int(1.0 * GIB),
+                "anon_pages_bytes": int(0.5 * GIB),
+            },
+            "app_groups": [],
+        }
+        g21_ok = evaluate_g21_status(healthy_wsl_snap, self.app.config_store.get_internal())
+        self.assertTrue(g21_ok["g21_pass"])
+        self.assertEqual(g21_ok["suggested_level"], "NONE")
+
+    def test_training_safe_mode_blocks_wsl_drop_and_protects_runtime(self) -> None:
+        # 1. 验证 python/pythonw/ssh/docker 均在永久受保护清单
+        for proc_name in ("python.exe", "pythonw.exe", "ssh.exe", "docker.exe", "vmmemwsl"):
+            self.assertIn(proc_name, PROTECTED_PROCESS_NAMES)
+        res_py = trim_group_working_sets([], "pythonw.exe")
+        self.assertFalse(res_py["ok"])
+
+        # 2. 模拟活跃训练目录（live_status.json phase=running + mem-keeper 心跳）
+        runs_root = self.tmp_root / "harbor_runs"
+        stage_dir = runs_root / "sft2" / "rl-v84s3-stage3"
+        keeper_dir = runs_root / "sft2" / "rl-v84s3-audit" / "mem-keeper"
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        keeper_dir.mkdir(parents=True, exist_ok=True)
+        (stage_dir / "live_status.json").write_text(
+            json.dumps({"phase": "running", "policy_step": 128}), encoding="utf-8"
+        )
+        (keeper_dir / "latest.json").write_text(json.dumps({"at": "now"}), encoding="utf-8")
+
+        tctx = detect_training_workload(str(runs_root), processes=[], mode="auto")
+        self.assertTrue(tctx["training_active"])
+        self.assertTrue(tctx["external_keeper_active"])
+
+        # 3. 即使强制开启 allow_auto_wsl_drop_caches 且强制抢救，训练期必须 100% 拦截 drop_wsl_page_cache
+        self.app.config_store.update({
+            "kiri_warmup_watch_dir": str(runs_root),
+            "training_safe_mode": "auto",
+            "allow_auto_wsl_drop_caches": True,
+        })
+        with mock.patch("memscope.elastic_guard.drop_wsl_page_cache") as mock_drop:
+            res = self.app.elastic_guard.ensure_headroom(
+                min_win_gib=99.0, force_reclaim=True, trigger_source="test_training_lock"
+            )
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["training_active"])
+            mock_drop.assert_not_called()
+
+        # 4. 单实例 Win32 互斥锁测试
+        mname = f"Local\\MemScope_UnitTest_{int(time.time() * 1000)}"
+        ok1, h1 = acquire_single_instance_mutex(mname)
+        self.assertTrue(ok1)
+        ok2, h2 = acquire_single_instance_mutex(mname)
+        self.assertFalse(ok2)
+        self.assertIsNone(h2)
+        release_single_instance_mutex(h1)
+        ok3, h3 = acquire_single_instance_mutex(mname)
+        self.assertTrue(ok3)
+        release_single_instance_mutex(h3)
+
     def test_plan_parser_safety_guards(self) -> None:
         raw = (
             "<think>internal english thought</think>\n"
@@ -259,6 +341,7 @@ class MemScopeTestSuite(unittest.TestCase):
                     "api_model": "ember · routing group",
                     "api_reasoning_effort": "high",
                     "auto_ai_enabled": True,
+                    "auto_cleanup_enabled": True,
                     "alert_ram_pct": 30.0,  # 故意设低阈值验证自动触发与冷却
                     "ai_cooldown_sec": 300,
                 }).encode("utf-8"),
@@ -376,19 +459,21 @@ class MemScopeTestSuite(unittest.TestCase):
                 self.assertTrue(ok_res["ready"])
                 self.assertFalse(ok_res["action_taken"])
 
-            # 8.2 显式 force=True 验证完整抢救路径与 guard_events 落盘
-            force_req = urllib.request.Request(
-                f"{base}/api/guard/ensure-headroom",
-                data=json.dumps({"min_win_gib": 0.1, "min_commit_gib": 0.1, "force": True, "source": "unit_test"}).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with urllib.request.urlopen(force_req, timeout=15) as r:
-                f_res = json.loads(r.read().decode("utf-8"))
-                self.assertTrue(f_res["ok"])
-                self.assertTrue(f_res["action_taken"])
-                self.assertIn("event", f_res)
-                self.assertGreaterEqual(len(self.app.storage.list_guard_events(limit=5)), 1)
+            # 8.2 显式 force=True 验证完整抢救路径与 guard_events 落盘（mock drop_wsl_page_cache 绝不打扰宿主机 Kiri）
+            with mock.patch("memscope.elastic_guard.drop_wsl_page_cache") as mock_drop:
+                force_req = urllib.request.Request(
+                    f"{base}/api/guard/ensure-headroom",
+                    data=json.dumps({"min_win_gib": 0.1, "min_commit_gib": 0.1, "force": True, "source": "unit_test"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(force_req, timeout=15) as r:
+                    f_res = json.loads(r.read().decode("utf-8"))
+                    self.assertTrue(f_res["ok"])
+                    self.assertTrue(f_res["action_taken"])
+                    self.assertIn("event", f_res)
+                    self.assertGreaterEqual(len(self.app.storage.list_guard_events(limit=5)), 1)
+                mock_drop.assert_not_called()
         finally:
             server.shutdown()
             server.server_close()

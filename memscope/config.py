@@ -16,23 +16,26 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "api_key": "",
     "api_model": "group/ember",
     "api_reasoning_effort": "medium",
-    "auto_ai_enabled": True,
-    "scheduled_patrol_enabled": True,
+    "auto_ai_enabled": False,
+    "scheduled_patrol_enabled": False,
     "patrol_interval_min": 15,
-    "auto_cleanup_enabled": True,
-    "auto_cleanup_min_ram_pct": 55.0,
-    "auto_cleanup_cooldown_sec": 120,
-    # G21 主动弹性护航（零 API 延迟本地分级无损自愈）
+    "auto_cleanup_enabled": False,
+    "auto_cleanup_min_ram_pct": 78.0,
+    "auto_cleanup_cooldown_sec": 300,
+    # G21 主动弹性护航（训练期零干扰模式：严禁清 WSL 缓存、仅裁纯桌面白名单、协同避让外部 Keeper）
     "elastic_guard_enabled": True,
+    "training_safe_mode": "auto",  # "auto" | "always" | "off"
+    "allow_auto_wsl_drop_caches": False,  # 默认严禁自动清 WSL 缓存，避免打断 Kiri/容器冷启与训练 I/O
     "g21_min_win_gib": 8.0,
     "g21_min_commit_gib": 20.0,
     "g21_min_wsl_gib": 14.0,
-    "guard_l1_win_gib": 10.5,
-    "guard_l2_win_gib": 9.0,
-    "guard_l2_commit_gib": 22.0,
-    "guard_wsl_cache_gib": 2.0,
-    "guard_l1_cooldown_sec": 90,
-    "guard_l2_cooldown_sec": 45,
+    "guard_l1_win_gib": 9.2,
+    "guard_l2_win_gib": 8.6,
+    "guard_l2_commit_gib": 21.0,
+    "guard_wsl_cache_gib": 3.5,
+    "guard_l1_cooldown_sec": 180,
+    "guard_l2_cooldown_sec": 90,
+    "guard_wsl_cooldown_sec": 600,
     "wsl_probe_interval_sec": 120,
     "kiri_warmup_watch_dir": r"E:\Deeplearning\harbor\runs",
     "sample_interval_sec": 3,
@@ -145,6 +148,7 @@ class ConfigStore:
                     "auto_cleanup_cooldown_sec",
                     "guard_l1_cooldown_sec",
                     "guard_l2_cooldown_sec",
+                    "guard_wsl_cooldown_sec",
                     "wsl_probe_interval_sec",
                 ):
                     try:
@@ -162,7 +166,9 @@ class ConfigStore:
                         elif k == "auto_cleanup_cooldown_sec":
                             iv = max(60, min(7200, iv))
                         elif k in ("guard_l1_cooldown_sec", "guard_l2_cooldown_sec"):
-                            iv = max(15, min(1800, iv))
+                            iv = max(30, min(1800, iv))
+                        elif k == "guard_wsl_cooldown_sec":
+                            iv = max(180, min(7200, iv))
                         elif k == "wsl_probe_interval_sec":
                             iv = max(65, min(900, iv))
                         else:
@@ -190,11 +196,15 @@ class ConfigStore:
                         cur[k] = round(fv, 2)
                     except (TypeError, ValueError):
                         pass
+                elif k == "training_safe_mode":
+                    if v in ("auto", "always", "off"):
+                        cur[k] = v
                 elif k in (
                     "auto_ai_enabled",
                     "scheduled_patrol_enabled",
                     "auto_cleanup_enabled",
                     "elastic_guard_enabled",
+                    "allow_auto_wsl_drop_caches",
                 ):
                     cur[k] = bool(v)
                 elif k == "api_provider":

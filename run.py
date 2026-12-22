@@ -15,6 +15,7 @@ import webbrowser
 
 from memscope.ai_detector import fmt_gb
 from memscope.server import MemScopeApp, create_server
+from memscope.win32_mem import acquire_single_instance_mutex, release_single_instance_mutex
 
 
 def _open_ui(url: str, app_window: bool) -> None:
@@ -92,8 +93,26 @@ def main() -> int:
         app.shutdown()
         return 0
 
+    # 单实例 Win32 互斥锁：防止重复启动两个 MemScope 实例对同一数据库和系统双倍触发清理
+    mutex_name = f"Local\\MemScope_SingleInstance_{args.port}"
+    got_mutex, mutex_handle = acquire_single_instance_mutex(mutex_name)
+    if not got_mutex:
+        url = f"http://{args.host}:{args.port}"
+        print(f"MemScope 已在运行 ({url})，无需重复启动。", flush=True)
+        if not args.no_browser:
+            _open_ui(url, args.app_window)
+        app.shutdown()
+        return 0
+
     app.start_background_sampler()
-    server = create_server(app, host=args.host, port=args.port)
+    try:
+        server = create_server(app, host=args.host, port=args.port)
+    except OSError as exc:
+        print(f"端口 {args.port} 已被占用，启动取消: {exc}", flush=True)
+        release_single_instance_mutex(mutex_handle)
+        app.shutdown()
+        return 1
+
     actual_port = server.server_address[1]
     url = f"http://{args.host}:{actual_port}"
     print(f"MemScope 已启动: {url} (PID={os.getpid()})，按 Ctrl+C 退出。", flush=True)
@@ -113,6 +132,7 @@ def main() -> int:
     finally:
         server.server_close()
         app.shutdown()
+        release_single_instance_mutex(mutex_handle)
         print("MemScope 已安全退出。", flush=True)
     return 0
 

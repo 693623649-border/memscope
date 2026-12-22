@@ -54,17 +54,16 @@
 | `purge_standby_cache` | 无损安全 (`safe`) | 清理 Windows Standby 备用缓存列表 | 仅管理员模式下生效，非管理员自动跳过并提示 |
 | `suggest_close_process` | 人工确认 (`manual_only`) | 建议用户核实后手动关闭的闲置高占用应用 | **代码层硬锁严禁自动执行**，仅在界面提供「定位进程」按钮 |
 
-### 5. G21 自动化防卡死主动弹性护航守护（Elastic Guard）
-专为自动化流水线（如 32 GiB 宿主机并行跑容器/训练/Agent 门禁 `WinAvail >= 8 GiB`、`CommitAvail >= 20 GiB`、`WSL可用 >= 14 GiB`）设计的**零 API 延迟本地分级无损自愈引擎**：
-- **L1 预防级**（`WinAvail < 10.5 GiB` 或 `WSL 缓存 >= 2.0 GiB`）：提前自动执行无损 WSL2 页缓存回收 + 后台冷工作集裁剪（通过 Win32 `GetForegroundWindow` 自动保护你当前正在交互的前台窗口，且检测 `kiri-restart-*.json` 避让 Kiri 容器冷启预热期）。
-- **L2 抢救级**（`WinAvail < 9.0 GiB` 或 `CommitAvail < 22.0 GiB`）：强力无损回收 + 管理员模式下清理 Standby 缓存，并落盘 `guard_events` 审计记录。
-- **L3 硬大户定位级**：若无损回收后仍低于 G21 红线，立即精准点名不可压缩硬大户（如高 Commit 模拟器、大量已完成未归档的 Agent/Lody 会话、WSL 匿名高占用或页面文件上限偏低），并联动外部大模型深度诊断。
-- **防 WSL 续命机制**：后台自动探测 WSL 内部间隔默认设为 `120s`（大于 `.wslconfig` 的 `vmIdleTimeout=60s`），且 `vmmemWSL` 休眠时绝不调 `wsl.exe`，彻底避免监控软件阻断 WSL 自动休眠归零。
-- **自动化脚本主动抢救接口**：任何外部脚本在门禁失败前只需调用：
-  ```powershell
-  Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:18765/api/guard/ensure-headroom" -ContentType "application/json" -Body '{"min_win_gib":8.5,"min_commit_gib":20.5}'
-  ```
-  MemScope 将在 2~3 秒内无损挤出可用余量并返回 `{ready, g21, reclaimed_phys_bytes, hard_blockers}`，杜绝自动化任务被动空等。
+### 5. 训练零干扰模式 & G21 自动化弹性护航（Training-Safe Elastic Guard）
+专为 32 GiB 宿主机上**训练（RL/SFT/Kiri/Docker）与日常桌面共存**设计的零干扰分级护航引擎：
+- **训练态自动感知 (`training_safe_mode = "auto"`)**：零子进程开销实时检测 Harbor/RL 活跃 `live_status.json`、`phase.json`、容器/SSH 进程以及外部 `rl_host_mem_keeper.py` 心跳，一旦发现训练或容器作业，自动锁定 **训练保护模式**（亦可在顶部下拉框手动设为「常驻锁定」）。
+- **训练期 4 条硬红线（代码级硬锁）**：
+  1. **100% 禁止自动 `drop_wsl_page_cache`**（无论护航或 AI 方案均硬拦截），彻底杜绝清页缓存打断 Kiri 嵌套 VM 冷启与 `guest agent` 超时；
+  2. **正向桌面白名单瘦身 (`DESKTOP_ONLY_TRIM_ALLOWLIST`)**：训练期仅允许对纯桌面浏览器/WebView/聊天/搜索进程做温和无损瘦身，**永久禁碰 `python` / `pythonw` / `ssh` / `docker` / `wsl` / `node` / `lody` / `magpie`**，并保护当前前台窗口；
+  3. **协同避让外部 Keeper**：检测到 Harbor `rl_host_mem_keeper.py` 在线时自动退后至极低兜底水位（`WinAvail < 8.3 GiB` / `Commit < 20.3 GiB`），避免双守护互搏；
+  4. **绝不在宽裕水位误触发**：仅在真正逼近危险水位（`WinAvail < 9.2 GiB` / `Commit < 21.0 GiB`）时介入，彻底消除高余量下的高频误清与大模型误报。
+- **单实例 Win32 互斥锁 + 防 WSL 续命**：启动强制校验 `Local\MemScope_SingleInstance_<port>` 与禁用 `SO_REUSEADDR`，杜绝双实例撞车；后台 WSL 探测间隔默认 `120s`（训练期拉长至 `300s`），绝不阻断 WSL `60s` 自动休眠。
+- **自动化脚本主动抢救接口 (`POST /api/guard/ensure-headroom`)**：达标时 `< 50 ms` 直通，不足时安全瘦身纯桌面进程并返回 `{ready, training_active, g21, reclaimed_phys_bytes, hard_blockers}`。
 - **Commit 天花板扩容工具**：配套 [scripts/expand_pagefile.ps1](scripts/expand_pagefile.ps1)，可一键以管理员权限安全扩容 `C:\pagefile.sys`（默认 `24~48 GiB`，把 Commit Limit 从 ~49 GiB 抬升至 ~79 GiB，支持 `-RestoreAuto` 一键还原）。
 
 ---

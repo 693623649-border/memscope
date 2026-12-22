@@ -357,6 +357,21 @@
     const g = gs.g21;
     $("chkElasticGuard").checked = Boolean(gs.enabled);
     $("btnGuardRescue").disabled = Boolean(gs.in_progress);
+    if ($("trainingModeSelect") && gs.training_safe_mode) {
+      $("trainingModeSelect").value = gs.training_safe_mode;
+    }
+
+    const tBadge = $("trainingModeBadge");
+    if (tBadge) {
+      if (gs.training_active) {
+        tBadge.classList.remove("hidden");
+        const coop = gs.external_keeper_active ? " · 协同避让Harbor" : "";
+        tBadge.textContent = `训练保护中 · 禁清WSL${coop}`;
+        tBadge.title = `检测到活跃训练/容器（${(gs.training_reasons || []).join(" / ")}）：已锁定严禁清 WSL 缓存、严禁触碰 python/docker/ssh，仅在危急水位温和瘦身纯桌面浏览器进程。`;
+      } else {
+        tBadge.classList.add("hidden");
+      }
+    }
 
     const light = $("g21Light");
     if (gs.in_progress) {
@@ -1374,10 +1389,21 @@
         state.config = res.config;
         toast(
           e.target.checked
-            ? "已开启 G21 主动弹性护航（低于安全垫自动无损回收，绝不杀进程）"
+            ? "已开启 G21 主动弹性护航（训练期禁清 WSL、仅在低水位温和瘦身纯桌面进程）"
             : "已暂停 G21 自动弹性护航",
           "ok"
         );
+        await refreshSnapshot(false);
+      }
+    });
+
+    $("trainingModeSelect").addEventListener("change", async (e) => {
+      const mode = e.target.value;
+      const res = await apiPost("/api/config", { training_safe_mode: mode });
+      if (res.ok) {
+        state.config = res.config;
+        const labels = { auto: "自动感知训练期", always: "常驻锁定训练保护", off: "日常模式" };
+        toast(`训练保护模式已切换为：${labels[mode] || mode}`, "ok");
         await refreshSnapshot(false);
       }
     });

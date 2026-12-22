@@ -93,16 +93,22 @@
         <div id="g21GuardBar" class="g21-guard-bar">
           <div class="g21-left">
             <span id="g21Light" class="g21-light is-ok">G21 护航就绪</span>
+            <span id="trainingModeBadge" class="g21-light is-train hidden" title="训练保护模式：严禁清 WSL 页缓存、禁碰 python/docker/ssh，仅在逼近底线时温和瘦身纯桌面浏览器进程">训练保护中</span>
             <span id="g21Metrics" class="g21-metrics mono">WinAvail -- / 8G · CommitAvail -- / 20G · WSL -- / 14G</span>
             <span id="g21Stats" class="g21-stats muted mono">24h 自愈 0 次</span>
           </div>
           <div class="g21-right">
-            <label class="toggle-wrap" title="开启后每 3 秒本地监控：WinAvail < 10.5G 或 WSL 缓存 >= 2G 自动无损回收（保护前台窗口与 Kiri 预热期，绝不杀进程）">
+            <select id="trainingModeSelect" class="select-xs" title="训练零干扰保护模式：自动感知（推荐）/ 常驻锁定 / 日常模式">
+              <option value="auto">训练保护: 自动感知</option>
+              <option value="always">训练保护: 常驻锁定</option>
+              <option value="off">训练保护: 日常模式</option>
+            </select>
+            <label class="toggle-wrap" title="开启后仅在真正逼近危险水位时温和无损瘦身（训练期禁清 WSL 缓存、仅裁纯桌面白名单，绝不打扰训练）">
               <input id="chkElasticGuard" type="checkbox" checked />
               <span class="toggle-track"></span>
               <span class="toggle-text">弹性护航</span>
             </label>
-            <button id="btnGuardRescue" class="btn btn-outline btn-xs" type="button" title="立即执行一次无损弹性抢救（回收 WSL 缓存 + 裁剪后台冷工作集）并返回 G21 余量">立即弹性抢救</button>
+            <button id="btnGuardRescue" class="btn btn-outline btn-xs" type="button" title="执行一次安全无损弹性抢救（训练期仅温和裁纯桌面进程，绝不动 WSL/训练进程）">立即弹性抢救</button>
           </div>
         </div>
         <div id="g21BlockersRow" class="g21-blockers hidden"></div>

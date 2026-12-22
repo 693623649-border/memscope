@@ -12,9 +12,10 @@ import urllib.error
 import urllib.request
 
 from .config import ConfigStore, normalize_model_name
-from .elastic_guard import is_kiri_warmup_active
+from .elastic_guard import detect_training_workload, is_kiri_warmup_active
 from .storage import MemoryStorage
 from .win32_mem import (
+    DESKTOP_ONLY_TRIM_ALLOWLIST,
     PROTECTED_PROCESS_NAMES,
     drop_wsl_page_cache,
     purge_standby_list,
@@ -53,8 +54,13 @@ def fmt_gb(b: int) -> str:
     return f"{b / MB:.0f} MB"
 
 
-def evaluate_local_alerts(analysis: dict[str, Any], cfg: dict[str, Any]) -> list[dict[str, Any]]:
-    """纯本地零成本规则哨兵，即时识别高水位、泄漏斜率、提交膨胀、内核池与 WSL 异常."""
+def evaluate_local_alerts(
+    analysis: dict[str, Any],
+    cfg: dict[str, Any],
+    *,
+    training_active: bool = False,
+) -> list[dict[str, Any]]:
+    """纯本地零成本规则哨兵（训练期自动静默 vmmemWSL 正常波动假告警，避免高频误触发大模型）."""
     alerts: list[dict[str, Any]] = []
     sys_mem = analysis["system"]
     rec = analysis["reconciliation"]
@@ -131,9 +137,11 @@ def evaluate_local_alerts(analysis: dict[str, Any], cfg: dict[str, Any]) -> list
             "metric": fmt_gb(hidden_bytes),
         })
 
-    # 5 分钟快速增长（疑似内存泄漏或突增）
+    # 5 分钟快速增长（疑似内存泄漏或突增；训练期屏蔽 vmmemWSL 正常容器波动）
     growth_thresh = int(cfg.get("alert_growth_5m_mb", 600)) * MB
     for grower in analysis.get("top_growers", [])[:3]:
+        if training_active and grower["group_key"] in ("vmmemwsl", "vmmem"):
+            continue
         if grower["delta_5m_bytes"] >= growth_thresh:
             alerts.append({
                 "code": f"FAST_GROWTH_{grower['group_key']}",
@@ -146,9 +154,9 @@ def evaluate_local_alerts(analysis: dict[str, Any], cfg: dict[str, Any]) -> list
                 "metric": f"+{fmt_gb(grower['delta_5m_bytes'])}/5m",
             })
 
-    # WSL2 缓存未归还宿主机
+    # WSL2 缓存未归还宿主机（训练期不报警、不诱导清 WSL 缓存）
     vmmem_ws = rec.get("vmmem_private_ws_bytes", 0)
-    if wsl.get("available") and vmmem_ws >= 2 * GB:
+    if (not training_active) and wsl.get("available") and vmmem_ws >= 2 * GB:
         wsl_cache = int(wsl.get("buffers_bytes", 0)) + int(wsl.get("cached_bytes", 0))
         if wsl_cache >= 1 * GB and (wsl_cache / max(1, vmmem_ws)) >= 0.35:
             alerts.append({
@@ -698,17 +706,23 @@ class ExternalAIDetector:
         return bool(cfg.get("effective_api_key")) or _is_keyless_local_endpoint(base_url)
 
     def _should_auto_cleanup(self, analysis: dict[str, Any], cfg: dict[str, Any], trigger_type: str) -> bool:
-        if not cfg.get("auto_cleanup_enabled", True):
+        if not cfg.get("auto_cleanup_enabled", False):
             return False
-        # 手动触发诊断且开启了「方案免批自动执行」时，无须等冷却期直接自动执行模型给出的无损方案
         if trigger_type == "manual":
             return True
         now = time.time()
-        cooldown = int(cfg.get("auto_cleanup_cooldown_sec", 120))
+        cooldown = int(cfg.get("auto_cleanup_cooldown_sec", 300))
         with self._lock:
             if self._last_auto_cleanup_ts and (now - self._last_auto_cleanup_ts < cooldown):
                 return False
-        return True
+        # 仅当真正达到内存压力水位时才自动执行清理，避免 50% 空闲时反复瘦身
+        sys_mem = analysis["system"]
+        min_ram_pct = float(cfg.get("auto_cleanup_min_ram_pct", 78.0))
+        commit_thresh = float(cfg.get("alert_commit_pct", 85.0))
+        return (
+            float(sys_mem["memory_load_pct"]) >= min_ram_pct
+            or float(sys_mem["commit_pct"]) >= commit_thresh
+        )
 
     def maybe_trigger_auto(
         self,
@@ -932,6 +946,12 @@ class ExternalAIDetector:
             before_used = int(before_snap["reconciliation"]["used_phys_bytes"]) if before_snap else 0
             before_vmmem = int(before_snap["reconciliation"]["vmmem_private_ws_bytes"]) if before_snap else 0
             raw_procs = self._get_processes_fn() if self._get_processes_fn else []
+            cfg_cur = self.config_store.get_internal()
+            tctx = detect_training_workload(
+                str(cfg_cur.get("kiri_warmup_watch_dir", "")),
+                processes=raw_procs,
+                mode=str(cfg_cur.get("training_safe_mode", "auto")),
+            )
 
             step_results: list[dict[str, Any]] = []
             for act in targets:
@@ -949,25 +969,44 @@ class ExternalAIDetector:
                     continue
 
                 if tool == "trim_group_working_set":
-                    res = trim_group_working_sets(raw_procs, str(args.get("group_key", "")))
-                elif tool == "trim_all_idle_working_sets":
-                    res = trim_all_safe_working_sets(
-                        raw_procs, min_mb=float(args.get("min_mb", 50)), protect_foreground=True
-                    )
-                elif tool == "drop_wsl_page_cache":
-                    cfg_cur = self.config_store.get_internal()
-                    warmup_active, warmup_file = is_kiri_warmup_active(
-                        str(cfg_cur.get("kiri_warmup_watch_dir", ""))
-                    )
-                    if warmup_active:
+                    gk = str(args.get("group_key", "")).lower().strip()
+                    if tctx["training_active"] and gk not in DESKTOP_ONLY_TRIM_ALLOWLIST:
                         res = {
                             "ok": False,
-                            "message": f"检测到 Kiri 冷启预热标记 ({warmup_file})，按安全基线暂缓清 WSL 缓存",
+                            "message": f"训练保护模式已拦截：仅允许瘦身纯桌面白名单进程，禁止触碰 {gk}",
+                        }
+                    else:
+                        res = trim_group_working_sets(raw_procs, gk)
+                elif tool == "trim_all_idle_working_sets":
+                    res = trim_all_safe_working_sets(
+                        raw_procs,
+                        min_mb=float(args.get("min_mb", 50)),
+                        protect_foreground=True,
+                        allowlist_only=DESKTOP_ONLY_TRIM_ALLOWLIST if tctx["training_active"] else None,
+                    )
+                elif tool == "drop_wsl_page_cache":
+                    if tctx["training_active"]:
+                        res = {
+                            "ok": False,
+                            "message": f"训练保护模式已硬拦截：训练/Kiri 运行期严禁执行 drop_wsl_page_cache（{'; '.join(tctx['reasons'][:2])}）",
+                        }
+                    elif tctx["kiri_warmup_active"]:
+                        res = {
+                            "ok": False,
+                            "message": f"检测到 Kiri 冷启预热标记 ({tctx['kiri_warmup_file']})，暂缓清 WSL 缓存",
+                        }
+                    elif mode == "auto" and not cfg_cur.get("allow_auto_wsl_drop_caches", False):
+                        res = {
+                            "ok": False,
+                            "message": "自动模式默认禁清 WSL 缓存（如需清理请确认无训练后手动点击“回收 Linux 缓存”）",
                         }
                     else:
                         res = drop_wsl_page_cache(timeout=6.0)
                 elif tool == "purge_standby_cache":
-                    res = purge_standby_list()
+                    if tctx["training_active"]:
+                        res = {"ok": False, "message": "训练保护模式跳过清理 Standby 缓存，保持热文件缓存稳定"}
+                    else:
+                        res = purge_standby_list()
                 else:
                     res = {"ok": False, "message": f"不支持的工具: {tool}"}
 

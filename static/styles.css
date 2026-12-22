@@ -557,6 +557,12 @@ html, body {
   border: 1px solid rgba(239, 68, 68, 0.5);
 }
 
+.g21-light.is-train {
+  background: rgba(56, 189, 248, 0.14);
+  color: #7dd3fc;
+  border: 1px solid rgba(56, 189, 248, 0.4);
+}
+
 .g21-metrics {
   font-size: 12px;
   color: var(--text-primary);

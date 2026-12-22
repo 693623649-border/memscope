@@ -24,7 +24,7 @@ TOKEN_ADJUST_PRIVILEGES = 0x0020
 TOKEN_QUERY = 0x0008
 CREATE_NO_WINDOW = 0x08000000
 
-# 禁止误杀的系统与关键保护进程（小写）
+# 禁止误杀及禁止自动工作集裁剪的系统、训练与核心开发守护进程（小写）
 PROTECTED_PROCESS_NAMES: frozenset[str] = frozenset({
     "system",
     "system idle",
@@ -49,10 +49,84 @@ PROTECTED_PROCESS_NAMES: frozenset[str] = frozenset({
     "vmmemwsl",
     "vmmem",
     "wslservice.exe",
+    "wslhost.exe",
+    "wsl.exe",
+    "docker.exe",
+    "docker-compose.exe",
+    "dockerd.exe",
+    "com.docker.backend.exe",
+    "ssh.exe",
+    "sshd.exe",
+    "python.exe",
+    "pythonw.exe",
+    "uv.exe",
+    "node.exe",
+    "bun.exe",
+    "bash.exe",
+    "pwsh.exe",
+    "powershell.exe",
+    "conhost.exe",
+    "openconsole.exe",
+    "windowsterminal.exe",
+    "wt.exe",
     "lody.exe",
     "magpie.exe",
     "agy.exe",
+    "codex.exe",
+    "claude.exe",
 })
+
+# 训练期专用正向白名单：仅允许对纯桌面浏览器/聊天/搜索/输入法进程做温和无损瘦身，绝不碰任何训练/容器/开发进程
+DESKTOP_ONLY_TRIM_ALLOWLIST: frozenset[str] = frozenset({
+    "chrome.exe",
+    "msedge.exe",
+    "msedgewebview2.exe",
+    "firefox.exe",
+    "brave.exe",
+    "opera.exe",
+    "cefviewwing.exe",
+    "wechat.exe",
+    "weixin.exe",
+    "wechatappex.exe",
+    "qq.exe",
+    "feishu.exe",
+    "lark.exe",
+    "dingtalk.exe",
+    "discord.exe",
+    "slack.exe",
+    "telegram.exe",
+    "steamwebhelper.exe",
+    "spotify.exe",
+    "cloudmusic.exe",
+    "qqmusic.exe",
+    "searchhost.exe",
+    "searchindexer.exe",
+    "widgets.exe",
+    "textinputhost.exe",
+    "doubaoimeassist.exe",
+    "imeservice.exe",
+    "phoneexperiencehost.exe",
+})
+
+_TRAINING_CMD_MARKERS: tuple[str, ...] = (
+    "rl_stage",
+    "rl-v8",
+    "rl-v7",
+    "rl-v9",
+    "hold_v8",
+    "g4_grab_and_hold",
+    "rl_v84",
+    "rl_v83",
+    "rl_kiri_guard",
+    "run_funnel",
+    "screen.py",
+    "sglang",
+    "vllm",
+    "verl",
+    "train_lora",
+    "launch_resume",
+    "recover_step",
+)
 
 
 class MEMORYSTATUSEX(ctypes.Structure):
@@ -187,6 +261,35 @@ _kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
 _kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
 _kernel32.TerminateProcess.restype = wintypes.BOOL
 _kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+_kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+_kernel32.CreateMutexW.restype = wintypes.HANDLE
+_kernel32.ReleaseMutex.argtypes = [wintypes.HANDLE]
+_kernel32.ReleaseMutex.restype = wintypes.BOOL
+ERROR_ALREADY_EXISTS = 183
+
+
+def acquire_single_instance_mutex(name: str) -> tuple[bool, Any]:
+    """创建 Win32 命名互斥量，严禁同一端口同时启动两个 MemScope 实例造成双倍清理撞车."""
+    handle = _kernel32.CreateMutexW(None, True, name)
+    if not handle:
+        return False, None
+    err = ctypes.get_last_error()
+    if err == ERROR_ALREADY_EXISTS:
+        _kernel32.CloseHandle(handle)
+        return False, None
+    return True, handle
+
+
+def release_single_instance_mutex(handle: Any) -> None:
+    if handle:
+        try:
+            _kernel32.ReleaseMutex(handle)
+        except Exception:
+            pass
+        try:
+            _kernel32.CloseHandle(handle)
+        except Exception:
+            pass
 _psapi.EmptyWorkingSet.argtypes = [wintypes.HANDLE]
 _psapi.EmptyWorkingSet.restype = wintypes.BOOL
 _ntdll.NtQuerySystemInformation.argtypes = [
@@ -710,8 +813,9 @@ def trim_all_safe_working_sets(
     *,
     protect_foreground: bool = True,
     exclude_names: set[str] | None = None,
+    allowlist_only: frozenset[str] | None = None,
 ) -> dict[str, Any]:
-    """对所有非保护、非前台、工作集大于阈值的普通用户态进程执行安全工作集瘦身."""
+    """对非保护、非前台进程执行安全工作集瘦身；训练期传入 allowlist_only 仅裁纯桌面非生产进程."""
     threshold = int(min_mb * 1024 * 1024)
     excluded = {n.lower() for n in (exclude_names or set())}
     fg_pid = get_foreground_pid() if protect_foreground else 0
@@ -727,28 +831,35 @@ def trim_all_safe_working_sets(
     trimmed = 0
     skipped = 0
     failed = 0
+    trimmed_names: set[str] = set()
     for proc in processes:
+        nl = proc["name_lower"]
         if (
             proc["protected"]
             or proc["working_set_bytes"] < threshold
             or (fg_pid > 0 and proc["pid"] == fg_pid)
-            or proc["name_lower"] in excluded
+            or nl in excluded
+            or (allowlist_only is not None and nl not in allowlist_only)
         ):
             skipped += 1
             continue
         res = trim_process_working_set(proc["pid"])
         if res["ok"]:
             trimmed += 1
+            trimmed_names.add(proc["name"])
         else:
             failed += 1
     fg_note = f"（已保护前台应用 {fg_name}）" if fg_name else ""
+    mode_note = "纯桌面白名单" if allowlist_only is not None else "后台非保护"
+    names_note = f" [{', '.join(sorted(trimmed_names)[:5])}]" if trimmed_names else ""
     return {
         "ok": True,
         "trimmed_count": trimmed,
         "skipped_count": skipped,
         "failed_count": failed,
+        "trimmed_names": sorted(trimmed_names),
         "foreground_protected": fg_name,
-        "message": f"已安全瘦身 {trimmed} 个后台进程的工作集{fg_note}（跳过受保护/小进程 {skipped} 个，受限 {failed} 个）",
+        "message": f"已安全瘦身 {trimmed} 个{mode_note}进程工作集{names_note}{fg_note}（跳过 {skipped} 个，受限 {failed} 个）",
     }
 
 
